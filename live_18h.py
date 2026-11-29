@@ -372,73 +372,91 @@ def make_entry(s, api, ticker, outcome, close_ts, markets):
         p['entry_oid']=oid; update(s,'ENTRY_RESTING'); l.accept(NAME,cid)
 
 
+def order_read_retry(api, oid, *, attempts=6):
+    """Order reads can briefly return 404 after a matching-engine write."""
+    for i in range(attempts):
+        try:
+            order=api.order(oid)
+            if order.get('order_id') != oid or not order.get('status'):
+                raise PilotError('Order identity/status not confirmed '+oid)
+            return order
+        except PilotError as e:
+            if 'HTTP 404' not in str(e) or i==attempts-1: raise
+            log('ORDER READ 404; retrying reconciliation',oid,i+1)
+            time.sleep(.5)
+
+
 def cancel_known(api, oid, ticker):
-    # Follow Kalshi V2 cancel with a read-back. In uncertainty, block further orders.
-    try:
-        api.cancel(oid, ticker)
-    except PilotError:
-        if api.order(oid).get('status') not in ('canceled', 'executed'):
-            raise
-    for _ in range(6):
-        if api.order(oid).get('status') in ('canceled', 'executed'):
-            return
+    # Do not cancel an already terminal order. A 404 is not proof of cancellation.
+    last_error=None
+    for i in range(8):
+        order=order_read_retry(api,oid)
+        if order.get('ticker')!=ticker: raise PilotError('Order ticker mismatch '+oid)
+        if order['status'] in ('canceled','executed'):
+            log('ENTRY ORDER TERMINAL VERIFIED',oid,order['status']); return order
+        if order['status']!='resting': raise PilotError('Unknown entry status '+str(order['status']))
+        try:
+            api.cancel(oid,ticker)
+        except PilotError as e:
+            last_error=e
+            if 'HTTP 404' not in str(e): raise
+            log('CANCEL 404; reconciling exact entry order',oid)
         time.sleep(.5)
-    raise PilotError('Could not confirm cancellation of '+oid)
+    order=order_read_retry(api,oid)
+    if order.get('ticker')==ticker and order['status'] in ('canceled','executed'): return order
+    raise PilotError('Could not confirm cancellation of '+oid+'; '+str(last_error or 'still resting'))
+
+
+def verified_entry_fills(api,p,order):
+    oid,ticker=p['entry_oid'],p['ticker']
+    if order.get('order_id')!=oid or order.get('ticker')!=ticker or order.get('client_order_id')!=p['entry_cid']:
+        raise PilotError('Entry order identity mismatch')
+    if order.get('status') not in ('canceled','executed'): raise PilotError('Entry not terminal')
+    reported=number(order['fill_count_fp'])
+    target=number(p['target_qty'])
+    if not reported.is_finite() or not 0<=reported<=target: raise PilotError('Invalid entry fill count')
+    if order['status']=='executed' and reported!=target: raise PilotError('Executed entry quantity mismatch')
+    for i in range(6):
+        data=api.request('GET','/portfolio/fills',params={'ticker':ticker,'order_id':oid,'limit':1000})
+        if data.get('cursor') or not isinstance(data.get('fills'),list): raise PilotError('Incomplete entry fills')
+        rows=[f for f in data['fills'] if f.get('order_id')==oid]
+        ids=[f.get('fill_id') for f in rows]
+        if any(not k for k in ids) or len(set(ids))!=len(ids): raise PilotError('Invalid entry fill identities')
+        quantities=[number(f['count_fp']) for f in rows]
+        if any(not q.is_finite() or q<=0 for q in quantities): raise PilotError('Invalid entry fills')
+        actual=sum(quantities,Decimal(0))
+        if actual==reported: return actual
+        if i<5: time.sleep(.5)
+    raise PilotError('Order and fill history disagree; manual reconciliation required')
 
 
 def after_entry(s, api):
-    p = s['position']
-    ticker, outcome = p['ticker'], p['outcome']
-    target = Decimal(p['target_qty'])
-    qty = current_position_qty(api, ticker, outcome)
-    if qty > target:
-        raise PilotError(f'Filled {qty} contracts exceeds submitted {target}; manual review')
-    oid = p.get('entry_oid')
-    if not oid:
-        raise PilotError('Unknown entry order ID. Manual reconciliation needed')
+    p=s['position']; ticker,outcome=p['ticker'],p['outcome']; target=Decimal(p['target_qty'])
+    qty=current_position_qty(api,ticker,outcome)
+    if qty>target: raise PilotError('Position exceeds submitted quantity')
+    oid=p.get('entry_oid')
+    if not oid: raise PilotError('Unknown entry order ID. Manual reconciliation needed')
     if STOP_FILE.exists() or CONTROL.drain():
         p['wait_until']=0; persist(s)
-        if api.order(oid).get('status') not in ('executed','canceled'):
-            cancel_known(api,oid,ticker)
+        cancel_known(api,oid,ticker)
         qty=current_position_qty(api,ticker,outcome)
-    if qty == 0:
-        order = api.order(oid)
-        if order.get('status') == 'executed':
-            # Could have filled and exited via native triggers before first poll.
-            log('ENTRY EXECUTED; POSITION ALREADY FLAT', ticker)
-            # An executed entry with zero net position is not proof of a sell;
-            # read actual opposite-side fills before reopening the trading loop.
-            p['initial_filled_qty'] = str(target)
-            if certify_flat_or_halt(s, api):
-                finish_trade(s, api)
-            return
-        if time.time() < min(p['close_ts'] - 20, p.get('wait_until', 0)):
-            return
-        cancel_known(api, oid, ticker)
-        qty = current_position_qty(api, ticker, outcome)
-        if qty == 0:
-            order = api.order(oid)
-            if order.get('status') != 'canceled':
-                raise PilotError('Entry not confirmed canceled while position absent; manual review')
-            # A partially filled order can have already exited before the next
-            # portfolio poll. Never treat it as unfilled without checking fills.
-            record = api.request('GET', '/portfolio/fills', params={'ticker':ticker,'order_id':oid,'limit':1000})
-            if record.get('cursor') or not isinstance(record.get('fills'),list):
-                raise PilotError('Cannot verify canceled entry fills')
-            actual = sum((number(f['count_fp']) for f in record['fills'] if f.get('order_id') == oid), Decimal(0))
-            if actual > 0:
-                if actual > target:
-                    raise PilotError('Canceled entry filled more than intended')
-                p['initial_filled_qty'] = str(actual)
-                if certify_flat_or_halt(s, api):
-                    finish_trade(s, api)
-                else:
-                    update(s, 'SETTLEMENT_PENDING' if time.time() >= p['close_ts'] else 'EXIT_RECONCILING')
+    if qty==0:
+        order=order_read_retry(api,oid)
+        if order['status'] not in ('executed','canceled'):
+            if time.time()<min(p['close_ts']-20,p.get('wait_until',0)): return
+            order=cancel_known(api,oid,ticker)
+        actual=verified_entry_fills(api,p,order)
+        qty=current_position_qty(api,ticker,outcome)
+        if qty==0:
+            if actual>0:
+                p['initial_filled_qty']=str(actual)
+                if certify_flat_or_halt(s,api): finish_trade(s,api)
+                else: update(s,'SETTLEMENT_PENDING' if time.time()>=p['close_ts'] else 'EXIT_RECONCILING')
                 return
-            log('ENTRY UNFILLED. No real position opened.')
-            CONTROL.release(NAME,p['entry_cid'])
-            update(s, 'IDLE', position=None)
-            return
+            if not flat_btc(api): raise PilotError('Zero entry fills but series not flat')
+            log('ENTRY UNFILLED VERIFIED. No real position opened.')
+            CONTROL.release(NAME,p['entry_cid']); update(s,'IDLE',position=None); return
+    if qty>target: raise PilotError('Position exceeds submitted quantity after cancellation')
     if qty < target:
         # Critical when orders can fill in pieces: do not leave the unfilled
         # remainder buying more shares after some native exits have occurred.
@@ -813,6 +831,39 @@ def eligible(snap,now):
                      else valid_price_tick(yes_price(side,EXIT_FLOOR),snap.price_ranges)))
 
 
+def recover_cancel_404(s,api):
+    """Recover only a verified zero-fill, expired cancellation halt; stay disarmed."""
+    from urllib.parse import quote
+    import shutil,sqlite3
+    p=s.get('position') or {}; oid=p.get('entry_oid'); ticker=p.get('ticker','')
+    if not oid or not ticker.startswith(SERIES+'-'): return False
+    expected='DELETE /portfolio/events/orders/'+oid+' HTTP 404'
+    if s.get('phase')!='HALTED' or not str(s.get('last_error','')).startswith(expected): return False
+    if p.get('exit_write_pending') or p.get('native_trigger_id') or p.get('filled_qty') or p.get('initial_filled_qty'): return False
+    if time.time()<p['close_ts']: return False
+    market=api.request('GET','/markets/'+quote(ticker,safe='')).get('market',{})
+    if market.get('ticker')!=ticker or market.get('status') not in ('finalized','settled') or market.get('result') not in ('yes','no'): return False
+    order=order_read_retry(api,oid)
+    if order['status']!='canceled' or verified_entry_fills(api,p,order)!=0: return False
+    if not flat_btc(api): return False
+    with CONTROL.lock() as l:
+        cs=l.read(); a=cs['active'].get(NAME)
+        if cs['armed'] or not str(cs.get('halt','')).startswith(NAME+' uncertain state: '+expected): return False
+        if not a or a.get('cid')!=p.get('entry_cid') or a.get('ticker')!=ticker or cs['streak'][NAME]>=6: return False
+        if l.c.execute('SELECT COUNT(*) FROM results WHERE cid=?',(p['entry_cid'],)).fetchone()[0]: return False
+        if l.c.execute('SELECT COUNT(*) FROM results').fetchone()[0]!=cs['completed'][NAME] or cs['completed'][NAME]!=s['completed_markets']: return False
+        if not flat_btc(api): return False
+        suffix='.pre_cancel_recovery_'+str(time.time_ns())
+        shutil.copy2(STATE_FILE,str(STATE_FILE)+suffix)
+        with sqlite3.connect(str(CONTROL.path)+suffix) as dest: l.c.backup(dest)
+        # Clear only the verified unfilled reservation; never reset sizing or history.
+        cs['active'].pop(NAME); cs['halt']=None; cs['armed']=False
+        update(s,'IDLE',position=None,last_error=None)
+        l.write(cs)
+        log('V15.1 CANCEL HALT RECOVERED ZERO FILLS; REMAINS DISARMED',ticker,'streak',cs['streak'][NAME],'next_qty',qty_for(cs['streak'][NAME],cs['cycle_base']))
+        return True
+
+
 def service():
     global CONTROL
     check_preflight(); CONTROL=Control()
@@ -825,7 +876,13 @@ def service():
         CONTROL.status()  # Missing or corrupt persistent control fails closed.
         if s is None: raise PilotError('Existing engine state required for V15 transition')
         if s['phase'] in ('HALTED','FINISHED'):
-            log('PREVIOUS SESSION',s['phase'],'manual review required'); return
+            try: recovered=recover_cancel_404(s,api)
+            except Exception as e:
+                log('V15.1 RECOVERY BLOCKED',str(e)); recovered=False
+            if not recovered:
+                while True:
+                    log('V15.1 HALTED; manual reconciliation required; no new entries',s.get('last_error')); time.sleep(30)
+        log('V15.1 ORDER CANCELLATION RECONCILIATION ENABLED')
         markets=V14Markets()
         try:
             # Never silently adopt or erase a local reservation on restart.
