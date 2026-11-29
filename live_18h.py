@@ -26,7 +26,7 @@ STATE_DIR=Path('/data')
 STATE_FILE=STATE_DIR / ('v14_'+NAME.lower()+'_state.json')
 STOP_FILE=STATE_DIR / 'STOP_NEW_ENTRIES'
 LOCK_FILE=STATE_DIR / ('v14_'+NAME.lower()+'.lock')
-ENGINE_REVISION='v14.0-'+NAME.lower()+'-independent-seven-loss-shared-halt'
+ENGINE_REVISION='v14.1-'+NAME.lower()+'-independent-seven-loss-local-halt'
 CONTROL=None
 ACTIVE = {'ENTRY_SENDING', 'ENTRY_RESTING', 'ENTRY_FILLED', 'NATIVE_PROTECTED',
           'SETTLEMENT_PENDING', 'EXIT_RECONCILING'}
@@ -182,7 +182,7 @@ def update(s, phase, **extras):
 
 def fail(s, msg):
     try: CONTROL.halt(NAME+' uncertain state: '+msg[:200])
-    except Exception: log('SHARED HALT WRITE FAILED; manually halt peer immediately')
+    except Exception: log('LOCAL HALT WRITE FAILED; manually stop this strategy immediately')
     update(s, 'HALTED', last_error=msg)
     log('HALTED; NO FURTHER ENTRIES:', msg)
     log('CHECK KALSHI PRO for open orders/positions NOW. Do not restart blindly.')
@@ -340,7 +340,7 @@ def make_entry(s, api, ticker, outcome, close_ts, markets):
     if s['phase']!='IDLE' or STOP_FILE.exists(): return
     if ticker in s.get('seen_markets',[]): return
     with CONTROL.lock() as l:
-        # Fresh signal while serialized with the peer's completed loss or entry.
+        # Fresh signal while serialized with this strategy's completed loss or entry.
         from shared import permission
         if not permission(l.read(),NAME) or STOP_FILE.exists(): return
         if not flat_btc(api): raise PilotError('Unexpected same-series exposure')
@@ -352,7 +352,7 @@ def make_entry(s, api, ticker, outcome, close_ts, markets):
         cid=str(uuid.uuid4())
         qty=l.reserve(NAME,cid,ticker,cash,MAX_ENTRY,FEE_RESERVE)
         if not qty:
-            log('ENTRY SKIPPED: shared gate, duplicate market or insufficient cash for full ladder size',ticker)
+            log('ENTRY SKIPPED: local gate, duplicate market or insufficient cash for full ladder size',ticker)
             return
         expiry=int(min(time.time()+ENTRY_SECONDS,close_ts-20))
         if expiry<=time.time()+1 or STOP_FILE.exists():
@@ -364,7 +364,7 @@ def make_entry(s, api, ticker, outcome, close_ts, markets):
         s['entry_attempts']+=1; s['seen_markets'].append(ticker); trim_market_history(s)
         update(s,'ENTRY_SENDING',position=p)
         log('V14 ENTRY REQUEST',NAME,ticker,outcome,'qty',qty,'limit',MAX_ENTRY,'stop',STOP,'TP',TP)
-        # Intent committed before exchange write. A failure leaves the intent blocking BOTH bots.
+        # Intent committed before exchange write. A failure leaves the intent blocking this bot.
         l.read()
         result=submit_native_entry(api,ticker=ticker,outcome=outcome,expiry=expiry,client_id=cid,quantity=qty)
         oid=result.get('order_id') or (result.get('order') or {}).get('order_id')
@@ -499,10 +499,10 @@ def finish_trade(s, api):
     if not flat_btc(api):
         update(s,'SETTLEMENT_PENDING'); return
     net=realized_net_pnl(api,p)
-    # Record shared loss and latch shutdown before allowing local IDLE. Retry is idempotent.
+    # Record local loss and latch shutdown before allowing local IDLE. Retry is idempotent.
     try: streak=CONTROL.finish(NAME,p['entry_cid'],p['ticker'],net)
     except Exception:
-        log('RESULT DB UNAVAILABLE; holding completed position in reconciliation; no new entries')
+        log('LOCAL RESULT STORE UNAVAILABLE; holding completed position in reconciliation; no new entries')
         update(s,'SETTLEMENT_PENDING'); return
     updated=dict(s,phase='IDLE',position=None,completed_markets=s['completed_markets']+1,
                  last_realized_net_pnl_usd=str(net),last_completed_ticker=p['ticker'],updated_at=time.time())
@@ -771,6 +771,7 @@ def eligible(snap,now):
 def service():
     global CONTROL
     check_preflight(); CONTROL=Control()
+    CONTROL.status()  # Missing or corrupt persistent control must fail closed.
     with LOCK_FILE.open('a+') as lockfile:
         fcntl.flock(lockfile,fcntl.LOCK_EX|fcntl.LOCK_NB)
         api=API(os.environ.get('KALSHI_API_KEY_ID',''),os.environ.get('KALSHI_PRIVATE_KEY_PEM',''))
@@ -779,19 +780,19 @@ def service():
             log('PREVIOUS SESSION',s['phase'],'manual review required'); return
         markets=V14Markets()
         try:
-            # Never silently adopt or erase a shared reservation on restart.
+            # Never silently adopt or erase a local reservation on restart.
             try:
                 cs=CONTROL.status(); reservation=cs['active'].get(NAME)
-                if s['phase']=='IDLE' and reservation: raise PilotError('Shared reservation without local position; inspect exchange')
+                if s['phase']=='IDLE' and reservation: raise PilotError('Local reservation without local position; inspect exchange')
                 if s['phase'] in ACTIVE and s.get('position') and reservation:
                     p=s['position']
-                    if reservation['cid']!=p['entry_cid']: raise PilotError('Shared/local intent mismatch')
+                    if reservation['cid']!=p['entry_cid']: raise PilotError('Control/engine intent mismatch')
                     if reservation['status']=='intent' and p.get('entry_oid'):
                         with CONTROL.lock() as l: l.accept(NAME,p['entry_cid'])
             except PilotError: raise
-            except Exception: log('SHARED DATABASE UNAVAILABLE at startup; existing exits only')
+            except Exception: log('LOCAL CONTROL UNAVAILABLE at startup; existing exits only')
             recover(s,api,markets)
-            log('V14 START',NAME,'series',SERIES,'base',BASE_QTY,'trigger',TRIGGER,'limit',MAX_ENTRY,'stop',STOP,'TP',TP,'seven-loss shared latch')
+            log('V14 START',NAME,'series',SERIES,'base',BASE_QTY,'trigger',TRIGGER,'limit',MAX_ENTRY,'stop',STOP,'TP',TP,'seven-loss local latch')
             heartbeat=0; failures=0
             while s['phase'] not in ('HALTED','FINISHED'):
                 now=time.time()
@@ -819,13 +820,13 @@ def service():
                         failures+=1; log('EXIT READ ERROR; native protection retained, retrying',type(e).__name__); time.sleep(2*failures); continue
                     if s['phase']=='IDLE' and not isinstance(e,PilotError):
                         failures+=1; log('ENTRY SCAN ERROR; no new order',type(e).__name__); time.sleep(min(10,failures*2)); continue
-                    # Unknown exchange write or inconsistent state: shared halt; native protection remains.
+                    # Unknown exchange write or inconsistent state: local halt; native protection remains.
                     raise
                 if time.monotonic()-heartbeat>=30:
                     try:
                         cs=CONTROL.status(); log('V14 HEARTBEAT',NAME,'phase',s['phase'],'streak',cs['streak'][NAME],
-                            'next_qty',qty_for(cs['streak'][NAME]),'shared_armed',cs['armed'],'shared_halt',cs['halt'])
-                    except Exception: log('V14 HEARTBEAT',NAME,'phase',s['phase'],'SHARED DB UNAVAILABLE — NO NEW ENTRIES')
+                            'next_qty',qty_for(cs['streak'][NAME]),'local_armed',cs['armed'],'local_halt',cs['halt'])
+                    except Exception: log('V14 HEARTBEAT',NAME,'phase',s['phase'],'LOCAL CONTROL UNAVAILABLE — NO NEW ENTRIES')
                     heartbeat=time.monotonic()
                 time.sleep(CHECK_INTERVAL)
         except Exception as e: fail(s,str(e))

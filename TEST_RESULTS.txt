@@ -1,8 +1,13 @@
-test_durable_exactly_once_and_shared_latch (test_postgres_integration.DatabaseIntegration.test_durable_exactly_once_and_shared_latch) ... skipped 'No disposable PostgreSQL test URL supplied'
-test_accepted_peer_allows (test_v14.V14Tests.test_accepted_peer_allows) ... ok
+test_durable_exactly_once_and_independent_latch (test_postgres_integration.LocalIntegration.test_durable_exactly_once_and_independent_latch) ... ok
+test_eth_seven_losses_and_btc_unchanged (test_postgres_integration.LocalIntegration.test_eth_seven_losses_and_btc_unchanged) ... ok
+test_missing_control_with_engine_state (test_postgres_integration.LocalIntegration.test_missing_control_with_engine_state) ... ok
+test_unknown_intent_and_manual_halt (test_postgres_integration.LocalIntegration.test_unknown_intent_and_manual_halt) ... ok
+test_win_and_unfilled (test_postgres_integration.LocalIntegration.test_win_and_unfilled) ... ok
+test_accepted_position_blocks_local (test_v14.V14Tests.test_accepted_position_blocks_local) ... ok
 test_break_even (test_v14.V14Tests.test_break_even) ... ok
+test_btc_latch (test_v14.V14Tests.test_btc_latch) ... ok
 test_cash_no_downsize (test_v14.V14Tests.test_cash_no_downsize) ... ok
-test_conservative_cash_reservation (test_v14.V14Tests.test_conservative_cash_reservation) ... ok
+test_cash_reservation (test_v14.V14Tests.test_cash_reservation) ... ok
 test_db_unavailable_blocks_entries (test_v14.V14Tests.test_db_unavailable_blocks_entries) ... ok
 test_eth_latch (test_v14.V14Tests.test_eth_latch) ... ok
 test_fee_net_loss (test_v14.V14Tests.test_fee_net_loss) ... ok
@@ -21,14 +26,13 @@ test_peer_position_not_blocks_same_series_flat (test_v14.V14Tests.test_peer_posi
 test_persist (test_v14.V14Tests.test_persist) ... ok
 test_restart_state (test_v14.V14Tests.test_restart_state) ... ok
 test_same_series_exposure_blocks (test_v14.V14Tests.test_same_series_exposure_blocks) ... ok
-test_shared_latch (test_v14.V14Tests.test_shared_latch) ... ok
 test_signal_both_directions (test_v14.V14Tests.test_signal_both_directions) ... ok
 test_signal_eligibility (test_v14.V14Tests.test_signal_eligibility) ... ok
 test_stop_does_not_block_result (test_v14.V14Tests.test_stop_does_not_block_result) ... ok
-test_unknown_entry_blocks_both (test_v14.V14Tests.test_unknown_entry_blocks_both) ... ok
+test_unknown_entry_blocks_only_local (test_v14.V14Tests.test_unknown_entry_blocks_only_local) ... ok
 test_win_reset (test_v14.V14Tests.test_win_reset) ... ok
 
 ----------------------------------------------------------------------
-Ran 28 tests in 0.003s
+Ran 32 tests in 0.079s
 
-OK (skipped=1)
+OK

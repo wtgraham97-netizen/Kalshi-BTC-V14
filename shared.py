@@ -1,60 +1,67 @@
-"""Single shared PostgreSQL control plane. No in-memory live fallback.
-Session-level advisory lock serializes entry submission and result recording.
-Durable intent precedes exchange write; unknown intent blocks both strategies.
+"""Per-service durable V14 control, backed by SQLite on its own /data volume.
+File lock serializes this strategy's entry intent, exchange write, and operator halt.
+Never shares state or cash reservations with another service.
 """
 from contextlib import contextmanager
 from decimal import Decimal as D
-import json, os
-from strategy import qty_for,next_streak
-LOCK=14002819
-KEY='v14_pair_1'
+from pathlib import Path
+import fcntl, json, sqlite3
+from strategy import NAME, qty_for, next_streak
 BASE={'BTC':2,'ETH':1}
 
-def initial():
-    return {'armed':False,'halt':None,'streak':{'BTC':0,'ETH':0},'active':{},'seen':{'BTC':[],'ETH':[]},'completed':{'BTC':0,'ETH':0}}
+
+def initial(name=NAME):
+    return {'strategy':name,'armed':False,'halt':None,'streak':{name:0},'active':{},'seen':{name:[]},'completed':{name:0}}
+
 
 def permission(s,name):
-    return bool(s['armed'] and not s['halt'] and name not in s['active'] and s['streak'][name]<7 and not any(x['status']=='intent' for x in s['active'].values()))
+    return bool(s['strategy']==name and s['armed'] and not s['halt'] and name not in s['active'] and s['streak'][name]<7)
+
 
 def reserve(s,name,cid,ticker,cash,price,fee):
     if not permission(s,name) or ticker in s['seen'][name]: return 0
-    q=qty_for(s['streak'][name], BASE[name])
-    # Subtract other's full reservation, even when exchange cash already reflects it.
-    # Deliberately conservative; skip rather than change ladder quantity.
-    other=sum((D(x['reserved']) for x in s['active'].values()),D(0))
-    debit=D(q)*(D(price)+D(fee))
-    if D(cash)-other<debit: return 0
+    q=qty_for(s['streak'][name],BASE[name]); debit=D(q)*(D(str(price))+D(str(fee)))
+    if D(str(cash))<debit: return 0
     s['active'][name]={'cid':cid,'ticker':ticker,'qty':q,'reserved':str(debit),'status':'intent'}
     s['seen'][name]=(s['seen'][name]+[ticker])[-4096:]
     return q
 
+
 def apply_result(s,name,cid,net):
     a=s['active'].get(name)
-    if not a or a['cid']!=cid: raise RuntimeError('Missing matching shared entry reservation')
-    s['streak'][name]=next_streak(s['streak'][name],net)
-    s['completed'][name]+=1
+    if s['strategy']!=name or not a or a['cid']!=cid: raise RuntimeError('Missing matching local entry reservation')
+    s['streak'][name]=next_streak(s['streak'][name],net); s['completed'][name]+=1
     del s['active'][name]
-    if s['streak'][name]>=7 and not s['halt']:
-        s['halt']=name+' reached seven consecutive realized net losses'
-        s['armed']=False
+    if s['streak'][name]>=7:
+        s['halt']=s['halt'] or name+' reached seven consecutive realized net losses'; s['armed']=False
     return s['streak'][name]
 
+
 class Control:
-    def __init__(self,url=None):
-        self.url=url or os.environ.get('V14_DATABASE_URL')
-        if not self.url: raise RuntimeError('V14_DATABASE_URL missing')
+    def __init__(self,path=None,name=NAME):
+        if name not in BASE: raise ValueError('Invalid strategy')
+        self.name=name; self.path=Path(path) if path is not None else Path('/data')/f'v14_{name.lower()}_control.sqlite3'
+        self.lock_path=self.path.with_suffix('.lock')
     @contextmanager
-    def lock(self):
-        import psycopg
-        with psycopg.connect(self.url,connect_timeout=5,autocommit=True,options='-c statement_timeout=10000 -c lock_timeout=10000') as c:
-            c.execute('SELECT pg_advisory_lock(%s)',(LOCK,))
-            try: yield Locked(c)
-            finally: c.execute('SELECT pg_advisory_unlock(%s)',(LOCK,))
+    def lock(self,create=False):
+        with self.lock_path.open('a+') as f:
+            fcntl.flock(f,fcntl.LOCK_EX)
+            if create and not self.path.exists():
+                if (self.path.parent/f'v14_{self.name.lower()}_state.json').exists():
+                    raise RuntimeError('Control missing with prior engine state; reconcile, do not initialize')
+                c=sqlite3.connect(self.path,timeout=10,isolation_level=None)
+                try:
+                    c.execute('PRAGMA synchronous=FULL'); l=Locked(c,self.name); l.initialize(); yield l
+                finally: c.close()
+            else:
+                with self.connection() as c: yield Locked(c,self.name)
+    @contextmanager
+    def connection(self):
+        c=sqlite3.connect(self.path.resolve().as_uri()+'?mode=rw',uri=True,timeout=10,isolation_level=None)
+        try: c.execute('PRAGMA synchronous=FULL'); yield c
+        finally: c.close()
     def status(self):
-        # Committed snapshot; no need to block on the peer's network write.
-        import psycopg
-        with psycopg.connect(self.url,connect_timeout=5,autocommit=True,options='-c statement_timeout=5000') as c:
-            return Locked(c).read()
+        with self.connection() as c: return Locked(c,self.name).read()
     def allowed(self,name):
         try: return permission(self.status(),name)
         except Exception: return False
@@ -74,54 +81,70 @@ class Control:
         with self.lock() as l:
             s=l.read(); s['armed']=False; s['halt']=s['halt'] or reason; l.write(s)
 
+
 class Locked:
-    def __init__(self,c): self.c=c
+    def __init__(self,c,name): self.c=c; self.name=name
     def initialize(self):
-        self.c.execute('CREATE TABLE IF NOT EXISTS v14_control (id text PRIMARY KEY, body jsonb NOT NULL)')
-        self.c.execute('CREATE TABLE IF NOT EXISTS v14_results (cid text PRIMARY KEY, strategy text NOT NULL, ticker text NOT NULL, net numeric NOT NULL, streak integer NOT NULL, created_at timestamptz DEFAULT now())')
-        self.c.execute('INSERT INTO v14_control VALUES (%s,%s::jsonb) ON CONFLICT DO NOTHING',(KEY,json.dumps(initial())))
+        # Called only on an explicitly new local DB; never resets an existing one.
+        self.c.execute('BEGIN IMMEDIATE')
+        try:
+            self.c.execute('CREATE TABLE control (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)')
+            self.c.execute('CREATE TABLE results (cid TEXT PRIMARY KEY, strategy TEXT NOT NULL, ticker TEXT NOT NULL, net TEXT NOT NULL, streak INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)')
+            self.c.execute('INSERT INTO control VALUES (1,?)',(json.dumps(initial(self.name)),)); self.c.execute('COMMIT')
+        except BaseException:
+            self.c.execute('ROLLBACK'); raise
     def read(self):
-        row=self.c.execute('SELECT body FROM v14_control WHERE id=%s',(KEY,)).fetchone()
-        if row is None: raise RuntimeError('Shared state missing; disarmed')
-        return row[0]
+        row=self.c.execute('SELECT body FROM control WHERE id=1').fetchone()
+        if row is None: raise RuntimeError('Local control missing; disarmed')
+        s=json.loads(row[0])
+        if s.get('strategy')!=self.name: raise RuntimeError('Wrong strategy control database')
+        return s
     def write(self,s):
-        q=self.c.execute('UPDATE v14_control SET body=%s::jsonb WHERE id=%s',(json.dumps(s),KEY))
-        if q.rowcount!=1: raise RuntimeError('Shared state missing')
+        if s.get('strategy')!=self.name: raise RuntimeError('Wrong strategy')
+        q=self.c.execute('UPDATE control SET body=? WHERE id=1',(json.dumps(s),))
+        if q.rowcount!=1: raise RuntimeError('Local state missing')
     def reserve(self,name,cid,ticker,cash,price,fee):
         s=self.read(); q=reserve(s,name,cid,ticker,cash,price,fee)
-        if q: self.write(s)  # autocommit while advisory lock remains held
+        if q: self.write(s)
         return q
     def accept(self,name,cid):
         s=self.read(); a=s['active'].get(name)
         if not a or a['cid']!=cid: raise RuntimeError('Reservation mismatch')
         a['status']='accepted'; self.write(s)
     def finish(self,name,cid,ticker,net):
-        # Exactly-once ledger and streak transition in same transaction.
-        with self.c.transaction():
-            prior=self.c.execute('SELECT strategy,ticker,net,streak FROM v14_results WHERE cid=%s',(cid,)).fetchone()
+        net=D(str(net))
+        if not net.is_finite(): raise ValueError('Invalid net')
+        self.c.execute('BEGIN IMMEDIATE')
+        try:
+            prior=self.c.execute('SELECT strategy,ticker,net,streak FROM results WHERE cid=?',(cid,)).fetchone()
             if prior:
-                if prior[:3]!=(name,ticker,D(net)): raise RuntimeError('Conflicting duplicate trade result')
-                return prior[3]
-            s=self.read(); n=apply_result(s,name,cid,net)
-            self.c.execute('INSERT INTO v14_results(cid,strategy,ticker,net,streak) VALUES(%s,%s,%s,%s,%s)',(cid,name,ticker,D(net),n))
-            self.write(s)
-            return n
+                if (prior[0],prior[1],D(prior[2]))!=(name,ticker,net): raise RuntimeError('Conflicting duplicate trade result')
+                n=prior[3]
+            else:
+                s=self.read(); a=s['active'].get(name)
+                if not a or a['ticker']!=ticker: raise RuntimeError('Ticker mismatch')
+                n=apply_result(s,name,cid,net)
+                self.c.execute('INSERT INTO results(cid,strategy,ticker,net,streak) VALUES(?,?,?,?,?)',(cid,name,ticker,str(net),n)); self.write(s)
+            self.c.execute('COMMIT'); return n
+        except BaseException:
+            self.c.execute('ROLLBACK'); raise
+
 
 if __name__=='__main__':
     import argparse
     p=argparse.ArgumentParser(); p.add_argument('action',choices=['init','status','arm','halt','results']); p.add_argument('--confirm',default=''); a=p.parse_args()
+    if not Path('/data').is_mount(): raise SystemExit('Persistent /data volume required')
     c=Control()
-    with c.lock() as l:
-        if a.action=='init': l.initialize()
-        elif a.action=='arm':
-            if a.confirm!='V13_FLAT_AND_STOPPED': raise SystemExit('Verify V13 stopped, account flat, both new services configured; explicit confirmation required')
+    with c.lock(create=a.action=='init') as l:
+        if a.action=='arm':
+            if a.confirm!='V13_FLAT_AND_STOPPED': raise SystemExit('Verify V13 stopped, account flat at transition, and this series flat; explicit confirmation required')
             s=l.read()
-            if s['halt'] or s['active']: raise SystemExit('Cannot arm latched or active control. Manual reconciliation required.')
-            from preflight import verify_flat
-            verify_flat()
+            if s['halt'] or s['active'] or s['streak'][NAME]>=7 or Path('/data/STOP_NEW_ENTRIES').exists(): raise SystemExit('Cannot arm latched, active or stopped control; manual reconciliation required')
+            from preflight import verify_series_flat
+            verify_series_flat()
             s['armed']=True; l.write(s)
         elif a.action=='halt':
             s=l.read(); s['armed']=False; s['halt']=s['halt'] or 'operator halt'; l.write(s)
         elif a.action=='results':
-            print(l.c.execute('SELECT * FROM v14_results ORDER BY created_at').fetchall()); raise SystemExit(0)
+            print(json.dumps(l.c.execute('SELECT * FROM results ORDER BY rowid').fetchall())); raise SystemExit(0)
         print(json.dumps(l.read(),indent=2))
