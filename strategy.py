@@ -7,7 +7,7 @@ if NAME not in ('BTC','ETH'): raise RuntimeError('Invalid strategy')
 SERIES = 'KX'+NAME+'15M'
 BASE_QTY = 2 if NAME=='BTC' else 1
 TRIGGER = D('.80')
-MAX_ENTRY = D('.80') if NAME=='BTC' else D('.20')
+MAX_ENTRY = D('.82') if NAME=='BTC' else D('.20')
 STOP = D('.70') if NAME=='BTC' else D('.005')
 TP = D('.95') if NAME=='BTC' else D('.50')
 SLIPPAGE_CENTS = 10 if NAME=='BTC' else 0
