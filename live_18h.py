@@ -589,9 +589,23 @@ def bounded_reduce_only_exit(s, api, qty, *, floor, reason):
     log('BOUNDED EXIT IOC ACCEPTED',p['ticker'],'order_id',oid,'not a confirmed fill')
 
 
-def emergency_reduce_only_exit(s, api, qty):
-    native = number(s['position'].get('native_stop_price', NATIVE_STOP))
-    floor = EXIT_FLOOR
+def btc_emergency_floor(snap, outcome):
+    """Lowest advertised valid outcome price supported by our IOC API path.
+
+    A marketable limit is not a fill guarantee. The native bracket stays intact.
+    Do not guess a tick when the exchange has not supplied its grid.
+    """
+    from kalshi_bot import valid_price_tick
+    from kalshi_api_helpers import yes_price
+    for n in range(1, 991):
+        floor = Decimal(n) / Decimal(1000)
+        if valid_price_tick(yes_price(outcome, floor), snap.price_ranges):
+            return floor
+    return None
+
+
+def emergency_reduce_only_exit(s, api, qty, *, floor=None):
+    floor = EXIT_FLOOR if floor is None else floor
     return bounded_reduce_only_exit(s,api,qty,floor=floor,reason='emergency_stop')
 
 
@@ -615,6 +629,35 @@ def guard_native_stop(s, api, markets, qty, *, force=False, snap=None):
     bid=getattr(snap,p['outcome']).bid
     native=number(p.get('native_stop_price',NATIVE_STOP))
     floor=EXIT_FLOOR
+    if NAME=='BTC':
+        # Latch on the first observed breach (or a terminal native trigger
+        # with residual exposure). Allow native execution its grace period,
+        # but never clear this persisted latch on a subsequent price recovery.
+        if (force or (bid is not None and bid <= native)) and not p.get('stop_breach_at'):
+            p['stop_breach_at']=now
+            persist(s)
+            log('BTC EMERGENCY STOP LATCHED',p['ticker'],'bid',bid,
+                'remaining',qty,'native_stop',native,'grace_seconds',NATIVE_GRACE_SECONDS)
+        if not p.get('stop_breach_at') or now-p['stop_breach_at'] < NATIVE_GRACE_SECONDS:
+            return
+        if bid is None:
+            log('BTC EMERGENCY NO EXECUTABLE BID',p['ticker'],'remaining',qty)
+            return
+        floor = btc_emergency_floor(snap,p['outcome'])
+        if floor is None or bid < floor:
+            log('BTC EMERGENCY NO SUPPORTED EXECUTABLE TICK',p['ticker'],'bid',bid,'floor',floor,'remaining',qty)
+            return
+        if not _prior_exit_order_is_terminal(p,api):
+            return
+        # Refresh the position after the quote and prior-order checks. A native
+        # order may have filled meanwhile. Never submit more than the residual.
+        remaining=current_position_qty(api,p['ticker'],p['outcome'])
+        if remaining > qty:
+            raise PilotError('Emergency residual position increased; inspect exchange')
+        if remaining <= 0 or time.time() >= p['close_ts']:
+            return
+        emergency_reduce_only_exit(s,api,remaining,floor=floor)
+        return
     if NAME=='ETH':
         opposite='no' if p['outcome']=='yes' else 'yes'
         favorite_bid=getattr(snap,opposite).bid
@@ -765,7 +808,9 @@ def eligible(snap,now):
     from kalshi_api_helpers import yes_price
     side=signal_side(snap)
     return bool(side and snap.status in ('open','active') and MIN_SECONDS_LEFT<snap.close_ts-now<=900
-                and all(valid_price_tick(yes_price(side,x),snap.price_ranges) for x in (MAX_ENTRY,STOP,TP,EXIT_FLOOR)))
+                and all(valid_price_tick(yes_price(side,x),snap.price_ranges) for x in (MAX_ENTRY,STOP,TP))
+                and (btc_emergency_floor(snap,side) is not None if NAME=='BTC'
+                     else valid_price_tick(yes_price(side,EXIT_FLOOR),snap.price_ranges)))
 
 
 def service():
@@ -793,6 +838,7 @@ def service():
             except Exception: log('LOCAL CONTROL UNAVAILABLE at startup; existing exits only')
             recover(s,api,markets)
             log('V14 START',NAME,'series',SERIES,'base',BASE_QTY,'trigger',TRIGGER,'limit',MAX_ENTRY,'stop',STOP,'TP',TP,'seven-loss local latch')
+            if NAME=='BTC': log('BTC EMERGENCY V14.2','persistent breach latch','native grace',NATIVE_GRACE_SECONDS,'marketable reduce-only IOC at minimum supported valid tick')
             heartbeat=0; failures=0
             while s['phase'] not in ('HALTED','FINISHED'):
                 now=time.time()
