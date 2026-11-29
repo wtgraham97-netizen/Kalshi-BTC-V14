@@ -500,14 +500,14 @@ def finish_trade(s, api):
         update(s,'SETTLEMENT_PENDING'); return
     net=realized_net_pnl(api,p)
     # Record local loss and latch shutdown before allowing local IDLE. Retry is idempotent.
-    try: streak=CONTROL.finish(NAME,p['entry_cid'],p['ticker'],net)
+    try: streak=CONTROL.finish(NAME,p['entry_cid'],p['ticker'],net,Decimal(available_cents(api))/100 if net>0 else None)
     except Exception:
         log('LOCAL RESULT STORE UNAVAILABLE; holding completed position in reconciliation; no new entries')
         update(s,'SETTLEMENT_PENDING'); return
     updated=dict(s,phase='IDLE',position=None,completed_markets=s['completed_markets']+1,
                  last_realized_net_pnl_usd=str(net),last_completed_ticker=p['ticker'],updated_at=time.time())
     persist(updated); s.update(updated)
-    log('V14 RESULT',NAME,p['ticker'],'net',net,'loss_streak',streak,'next_qty',qty_for(streak))
+    log('V14 RESULT',NAME,p['ticker'],'net',net,'loss_streak',streak,'next_qty',qty_for(streak,CONTROL.status().get('cycle_base') or 0))
 
 
 def exit_fill_count(api, p):
@@ -816,11 +816,14 @@ def eligible(snap,now):
 def service():
     global CONTROL
     check_preflight(); CONTROL=Control()
-    CONTROL.status()  # Missing or corrupt persistent control must fail closed.
     with LOCK_FILE.open('a+') as lockfile:
         fcntl.flock(lockfile,fcntl.LOCK_EX|fcntl.LOCK_NB)
         api=API(os.environ.get('KALSHI_API_KEY_ID',''),os.environ.get('KALSHI_PRIVATE_KEY_PEM',''))
-        s=read_state() or new_state(api)
+        s=read_state()
+        from preflight import verify_series_flat
+        CONTROL.migrate(s,lambda: Decimal(available_cents(api))/100,lambda: verify_series_flat(api))
+        CONTROL.status()  # Missing or corrupt persistent control fails closed.
+        if s is None: raise PilotError('Existing engine state required for V15 transition')
         if s['phase'] in ('HALTED','FINISHED'):
             log('PREVIOUS SESSION',s['phase'],'manual review required'); return
         markets=V14Markets()
@@ -837,7 +840,7 @@ def service():
             except PilotError: raise
             except Exception: log('LOCAL CONTROL UNAVAILABLE at startup; existing exits only')
             recover(s,api,markets)
-            log('V14 START',NAME,'series',SERIES,'base',BASE_QTY,'trigger',TRIGGER,'limit',MAX_ENTRY,'stop',STOP,'TP',TP,'seven-loss local latch')
+            log('V14 START',NAME,'series',SERIES,'base',CONTROL.status()['cycle_base'],'trigger',TRIGGER,'limit',MAX_ENTRY,'stop',STOP,'TP',TP,'six-loss local latch','BTC V15 native bracket dynamic sizing')
             if NAME=='BTC': log('BTC EMERGENCY V14.2','persistent breach latch','native grace',NATIVE_GRACE_SECONDS,'marketable reduce-only IOC at minimum supported valid tick')
             heartbeat=0; failures=0
             while s['phase'] not in ('HALTED','FINISHED'):
@@ -871,7 +874,7 @@ def service():
                 if time.monotonic()-heartbeat>=30:
                     try:
                         cs=CONTROL.status(); log('V14 HEARTBEAT',NAME,'phase',s['phase'],'streak',cs['streak'][NAME],
-                            'next_qty',qty_for(cs['streak'][NAME]),'local_armed',cs['armed'],'local_halt',cs['halt'])
+                            'next_qty',qty_for(cs['streak'][NAME],cs.get('cycle_base') or 0),'local_armed',cs['armed'],'local_halt',cs['halt'])
                     except Exception: log('V14 HEARTBEAT',NAME,'phase',s['phase'],'LOCAL CONTROL UNAVAILABLE — NO NEW ENTRIES')
                     heartbeat=time.monotonic()
                 time.sleep(CHECK_INTERVAL)
