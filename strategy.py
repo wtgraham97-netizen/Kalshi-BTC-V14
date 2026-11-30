@@ -9,6 +9,7 @@ BASE_QTY = 0  # BTC V15: calculate from available cash
 LOSS_LIMIT = 8
 MULTIPLIERS = (1, 2, 4, 8, 1, 2, 4, 8)
 UP_THRESHOLD = D("26")
+RECOVERY_DIVISOR = D("13")
 FEE_MULTIPLIER = D("1")
 TAKER_RATE = D(".07")
 MAKER_RATE = D(".0175")
@@ -41,12 +42,15 @@ def minimum_funding(base):
     if type(base) is not int or base<0: raise ValueError('Invalid base')
     return DOWN_THRESHOLD*base
 
-def post_win_base(cash, base):
-    cash=D(str(cash))
-    if not cash.is_finite() or cash<0 or type(base) is not int or base<0: raise ValueError('Invalid sizing inputs')
-    if cash>=UP_THRESHOLD*(base+1): return base_for(cash)
-    if cash<minimum_funding(base): return int(cash//DOWN_THRESHOLD)
-    return base
+def post_win_sizing(cash, high_water, peak_base):
+    cash, high_water = D(str(cash)), D(str(high_water))
+    if not cash.is_finite() or cash < 0 or not high_water.is_finite() or high_water < 0 or type(peak_base) is not int or peak_base < 0:
+        raise ValueError('Invalid sizing inputs')
+    if cash > high_water:
+        base = base_for(cash)
+        return base, cash, base
+    return min(peak_base, int(cash // RECOVERY_DIVISOR)), high_water, peak_base
+
 ARM='AUTHORIZE_V14_'+NAME+'_REAL_MONEY'
 
 def qty_for(streak, base=BASE_QTY):

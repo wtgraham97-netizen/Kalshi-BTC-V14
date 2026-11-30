@@ -912,7 +912,7 @@ def service():
             except PilotError: raise
             except Exception: log('LOCAL CONTROL UNAVAILABLE at startup; existing exits only')
             recover(s,api,markets)
-            log('V14 START',NAME,'series',SERIES,'base',CONTROL.status()['cycle_base'],'trigger',TRIGGER,'limit',MAX_ENTRY,'stop',STOP,'TP',TP,'eight-loss local latch','BTC V16 two four-loss cycles','down_threshold',minimum_funding(CONTROL.status()['cycle_base']))
+            log('V14 START',NAME,'series',SERIES,'base',CONTROL.status()['cycle_base'],'trigger',TRIGGER,'limit',MAX_ENTRY,'stop',STOP,'TP',TP,'eight-loss local latch','BTC V16.1 two four-loss cycles','growth_divisor',26,'recovery_divisor',13,'eight_loss_funding',minimum_funding(CONTROL.status()['cycle_base']),'cash_high_water',CONTROL.status()['cash_high_water'],'peak_base',CONTROL.status()['peak_base'])
             if NAME=='BTC': log('BTC EMERGENCY V14.2','persistent breach latch','native grace',NATIVE_GRACE_SECONDS,'marketable reduce-only IOC at minimum supported valid tick')
             heartbeat=0; failures=0
             while s['phase'] not in ('HALTED','FINISHED'):

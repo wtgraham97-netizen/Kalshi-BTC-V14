@@ -6,12 +6,12 @@ from contextlib import contextmanager
 from decimal import Decimal as D
 from pathlib import Path
 import fcntl, json, sqlite3, time
-from strategy import NAME, qty_for, next_streak, base_for, LOSS_LIMIT, post_win_base, MULTIPLIERS, UNIT_DEBIT, minimum_funding
+from strategy import NAME, qty_for, next_streak, base_for, LOSS_LIMIT, post_win_sizing, MULTIPLIERS, UNIT_DEBIT, minimum_funding
 BASE={'BTC':0}
 
 
 def initial(name=NAME):
-    return {'strategy':name,'armed':False,'halt':None,'streak':{name:0},'active':{},'seen':{name:[]},'completed':{name:0},'cycle_base':None,'sizing_version':16,'multiplier':1}
+    return {'strategy':name,'armed':False,'halt':None,'streak':{name:0},'active':{},'seen':{name:[]},'completed':{name:0},'cycle_base':None,'sizing_version':161,'multiplier':1,'cash_high_water':None,'peak_base':None}
 
 
 def permission(s,name):
@@ -41,7 +41,9 @@ def apply_result(s,name,cid,net,cash=None):
     del s['active'][name]
     if D(str(net))>0:
         if cash is None: raise RuntimeError('Post-win cash required')
-        s['cycle_base']=post_win_base(cash,s['cycle_base'])
+        base, high, peak = post_win_sizing(cash,s['cash_high_water'],s['peak_base'])
+        s['cycle_base']=base; s['cash_high_water']=str(high); s['peak_base']=peak
+        if base<1: s['armed']=False; s['halt']=s['halt'] or name+' insufficient cash for recovery base unit'
     s['multiplier']=MULTIPLIERS[s['streak'][name]] if s['streak'][name]<LOSS_LIMIT else 0
     if s['streak'][name]>=LOSS_LIMIT:
         s['halt']=s['halt'] or name+' reached eight consecutive realized net losses'; s['armed']=False
@@ -75,9 +77,10 @@ class Control:
         # Only transition from the existing V15 control after a fresh cycle, flat and paused.
         with self.lock() as l:
             s=l.read_raw()
-            if s.get('sizing_version')==16:
+            if s.get('sizing_version')==161:
                 l.read(); return False
-            if s.get('sizing_version')!=15: raise RuntimeError('Expected V15 sizing version')
+            version=s.get('sizing_version')
+            if version not in (15,16): raise RuntimeError('Expected V15 or V16 sizing version')
             if s.get('armed') is not False or s.get('halt') or s.get('active') != {} or s.get('streak') != {'BTC':0}:
                 raise RuntimeError('V16 migration requires paused, unhalted, flat BTC at zero loss streak')
             if not engine_state or engine_state.get('phase')!='IDLE' or engine_state.get('position') is not None:
@@ -86,13 +89,20 @@ class Control:
             if s.get('completed') != {'BTC':count} or engine_state.get('completed_markets')!=count:
                 raise RuntimeError('V16 migration: historical result count mismatch')
             verify_flat()
-            base=base_for(cash_reader())
-            backup=self.path.with_name(self.path.stem+'.pre_v16_'+str(time.time_ns())+'.sqlite3')
-            with sqlite3.connect(backup) as dest: l.c.backup(dest)
-            s['sizing_version']=16; s['cycle_base']=base; s['multiplier']=1
+            cash=D(str(cash_reader()))
+            calculated=base_for(cash)
+            base=calculated if version==15 else s['cycle_base']
+            if type(base) is not int or base<0: raise RuntimeError('Invalid prior base')
+            if version==16 and cash<D(base)*D('13'): raise RuntimeError('Existing base lacks four-loss recovery funding; manual review required')
+            high=max(cash,D(base)*D('26'))
+            backup=self.path.with_name(self.path.stem+('.pre_v16_' if version==15 else '.pre_v161_')+str(time.time_ns())+'.sqlite3')
+            dest=sqlite3.connect(backup)
+            try: l.c.backup(dest)
+            finally: dest.close()
+            s['sizing_version']=161; s['cycle_base']=base; s['multiplier']=1; s['cash_high_water']=str(high); s['peak_base']=base
             if base<1: s['halt']='BTC insufficient cash for initial V16 base unit'; s['armed']=False
             l.write(s)
-            print('V16 MIGRATION VERIFIED historical_results',count,'cycle_base',base,'minimum_funding',minimum_funding(base),'backup',backup,flush=True)
+            print('V16.1 MIGRATION VERIFIED historical_results',count,'cycle_base',base,'cash_high_water',high,'peak_base',base,'eight_loss_funding',minimum_funding(base),'backup',backup,flush=True)
             return True
     def status(self):
         with self.connection() as c: return Locked(c,self.name).read()
@@ -135,7 +145,10 @@ class Locked:
         return s
     def read(self):
         s=self.read_raw()
-        if s.get('sizing_version')!=16: raise RuntimeError('V16 migration required')
+        if s.get('sizing_version')!=161: raise RuntimeError('V16.1 migration required')
+        if s['cycle_base'] is not None:
+            peak=s.get('peak_base'); high=D(str(s.get('cash_high_water')))
+            if type(peak) is not int or peak<s['cycle_base'] or not high.is_finite() or high<D(peak)*D('26'): raise RuntimeError('Invalid persisted high-water state')
         streak=s['streak'][self.name]
         qty_for(streak,s['cycle_base'] if s['cycle_base'] is not None else 0)
         if s.get('multiplier')!=(MULTIPLIERS[streak] if streak<LOSS_LIMIT else 0): raise RuntimeError('Persisted multiplier mismatch')
