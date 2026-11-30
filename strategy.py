@@ -1,17 +1,22 @@
 """Immutable per-repository settings; all prices are outcome-side dollars."""
-from decimal import Decimal as D
+from decimal import Decimal as D, ROUND_CEILING
 from pathlib import Path
 import json
 NAME = json.loads(Path(__file__).with_name('strategy.json').read_text())['strategy']
 if NAME not in ('BTC','ETH'): raise RuntimeError('Invalid strategy')
 SERIES = 'KX'+NAME+'15M'
 BASE_QTY = 0  # BTC V15: calculate from available cash
-LOSS_LIMIT = 6
+LOSS_LIMIT = 8
+MULTIPLIERS = (1, 2, 4, 8, 1, 2, 4, 8)
+UP_THRESHOLD = D("26")
+FEE_MULTIPLIER = D("1")
+TAKER_RATE = D(".07")
+MAKER_RATE = D(".0175")
 
 def base_for(cash):
     cash = D(str(cash))
     if not cash.is_finite() or cash < 0: raise ValueError('Invalid cash')
-    return int(cash // D('62'))
+    return int(cash // UP_THRESHOLD)
 
 TRIGGER = D('.80')
 MAX_ENTRY = D('.82') if NAME=='BTC' else D('.20')
@@ -21,12 +26,33 @@ SLIPPAGE_CENTS = 10 if NAME=='BTC' else 0
 EXIT_FLOOR = D('.60') if NAME=='BTC' else D('.001')
 MIN_SECONDS_LEFT=35
 ENTRY_SECONDS=30
-FEE_RESERVE=D('.07')  # conservative per contract reserve for entry only
+# Upper bound at the 82c limit, rounded up per whole contract to cents.
+# At standard quadratic rate, premium + fee increases throughout [0,.82].
+# Conservative relative to the exchange's per-order fee rounding accumulator.
+FEE_RESERVE=(TAKER_RATE*FEE_MULTIPLIER*MAX_ENTRY*(1-MAX_ENTRY)).quantize(D('.01'),rounding=ROUND_CEILING)
+UNIT_DEBIT=MAX_ENTRY+FEE_RESERVE
+DOWN_THRESHOLD=UNIT_DEBIT*sum(MULTIPLIERS)
+
+def validate_fee_metadata(series):
+    if series.get('ticker') != SERIES or series.get('fee_type') != 'quadratic' or D(str(series.get('fee_multiplier'))) != FEE_MULTIPLIER:
+        raise RuntimeError('Unexpected series fee schedule: review before trading')
+
+def minimum_funding(base):
+    if type(base) is not int or base<0: raise ValueError('Invalid base')
+    return DOWN_THRESHOLD*base
+
+def post_win_base(cash, base):
+    cash=D(str(cash))
+    if not cash.is_finite() or cash<0 or type(base) is not int or base<0: raise ValueError('Invalid sizing inputs')
+    if cash>=UP_THRESHOLD*(base+1): return base_for(cash)
+    if cash<minimum_funding(base): return int(cash//DOWN_THRESHOLD)
+    return base
 ARM='AUTHORIZE_V14_'+NAME+'_REAL_MONEY'
 
 def qty_for(streak, base=BASE_QTY):
     if type(streak) is not int or not 0<=streak<=LOSS_LIMIT: raise ValueError('Invalid loss streak')
-    return base*2**streak if streak<LOSS_LIMIT else 0
+    if type(base) is not int or base<0: raise ValueError('Invalid base')
+    return base*MULTIPLIERS[streak] if streak<LOSS_LIMIT else 0
 
 def next_streak(streak, net):
     if type(streak) is not int or not 0<=streak<=LOSS_LIMIT: raise ValueError('Invalid streak')
