@@ -13,10 +13,10 @@ from kalshi_api_helpers import (API, PilotError, TRIGGER, MAX_ENTRY, STOP, TP,
                            ONE, window, tick_ok, get_btc_feed,
                            assert_no_btc_orders_or_positions)
 
-from strategy import (NAME,SERIES,BASE_QTY,ARM,STOP,SLIPPAGE_CENTS,EXIT_FLOOR,
-                      MIN_SECONDS_LEFT,ENTRY_SECONDS,FEE_RESERVE,signal_side,qty_for)
+from strategy import (NAME,SERIES,ARM,STOP,SLIPPAGE_CENTS,EXIT_FLOOR,
+                      MIN_SECONDS_LEFT,ENTRY_SECONDS,FEE_RESERVE,signal_side)
 from shared import Control
-from strategy import LOSS_LIMIT, validate_fee_metadata, minimum_funding
+from strategy import validate_fee_metadata
 from liquidity import emit, near_exit, report_fills, start_observer
 ARM_VALUE=ARM
 CHECK_INTERVAL=2.0
@@ -153,6 +153,7 @@ def realized_net_pnl(api, p):
         proceeds += revenue
     net=proceeds-cost-buy_fee-sell_fee
     report_fills(p,entries,exits,net)
+    p['verified_total_entry_qty']=str(bought)
     return net
 
 
@@ -526,8 +527,8 @@ def finish_trade(s, api):
     if not flat_btc(api):
         update(s,'SETTLEMENT_PENDING'); return
     net=realized_net_pnl(api,p)
-    # Record local loss and latch shutdown before allowing local IDLE. Retry is idempotent.
-    try: streak=CONTROL.finish(NAME,p['entry_cid'],p['ticker'],net,Decimal(available_cents(api))/100)
+    # Record verified net and strategy equity before allowing local IDLE. Retry is idempotent.
+    try: CONTROL.finish(NAME,p['entry_cid'],p['ticker'],net,filled_qty=p['verified_total_entry_qty'])
     except Exception:
         log('LOCAL RESULT STORE UNAVAILABLE; holding completed position in reconciliation; no new entries')
         update(s,'SETTLEMENT_PENDING'); return
@@ -535,7 +536,7 @@ def finish_trade(s, api):
                  last_realized_net_pnl_usd=str(net),last_completed_ticker=p['ticker'],updated_at=time.time())
     persist(updated); s.update(updated)
     cs=CONTROL.status()
-    log('V14 RESULT',NAME,p['ticker'],'net',net,'loss_streak',cs['current_loss_streak'],'next_qty',qty_for(streak,cs.get('cycle_base') or 0),'first_sequence_exhausted',cs['first_sequence_exhausted'],'ladder_index',streak,'realized_equity',cs['realized_equity'],'cash_high_water',cs['cash_high_water'])
+    log('V18 RESULT',NAME,p['ticker'],'net',net,'next_target_qty',cs['peak_qty'],'realized_equity',cs['realized_equity'],'high_water',cs['high_water'],'v18_count',cs['v18_count'],'v18_net',cs['v18_net'])
 
 
 def exit_fill_count(api, p):
@@ -861,7 +862,7 @@ def recover_cancel_404(s,api):
     with CONTROL.lock() as l:
         cs=l.read(); a=cs['active'].get(NAME)
         if cs['armed'] or not str(cs.get('halt','')).startswith(NAME+' uncertain state: '+expected): return False
-        if not a or a.get('cid')!=p.get('entry_cid') or a.get('ticker')!=ticker or cs['streak'][NAME]>=LOSS_LIMIT: return False
+        if not a or a.get('cid')!=p.get('entry_cid') or a.get('ticker')!=ticker: return False
         if l.c.execute('SELECT COUNT(*) FROM results WHERE cid=?',(p['entry_cid'],)).fetchone()[0]: return False
         if l.c.execute('SELECT COUNT(*) FROM results').fetchone()[0]!=cs['completed'][NAME] or cs['completed'][NAME]!=s['completed_markets']: return False
         if not flat_btc(api): return False
@@ -872,7 +873,7 @@ def recover_cancel_404(s,api):
         cs['active'].pop(NAME); cs['halt']=None; cs['armed']=False
         update(s,'IDLE',position=None,last_error=None)
         l.write(cs)
-        log('V15.1 CANCEL HALT RECOVERED ZERO FILLS; REMAINS DISARMED',ticker,'streak',cs['streak'][NAME],'next_qty',qty_for(cs['streak'][NAME],cs['cycle_base']))
+        log('V15.1 CANCEL HALT RECOVERED ZERO FILLS; REMAINS DISARMED',ticker,'target_qty',cs['peak_qty'])
         return True
 
 
@@ -883,10 +884,11 @@ def service():
         fcntl.flock(lockfile,fcntl.LOCK_EX|fcntl.LOCK_NB)
         api=API(os.environ.get('KALSHI_API_KEY_ID',''),os.environ.get('KALSHI_PRIVATE_KEY_PEM',''))
         s=read_state()
-        from preflight import verify_series_flat
+        from preflight import verify_flat
         def verify_migration():
-            verify_series_flat(api)
+            verify_flat(api)
             validate_fee_metadata(api.request('GET','/series/'+SERIES).get('series',{}))
+            return True
         CONTROL.migrate(s,lambda: Decimal(available_cents(api))/100,verify_migration)
         CONTROL.status()  # Missing or corrupt persistent control fails closed.
         if s is None: raise PilotError('Existing engine state required for V15 transition')
@@ -913,7 +915,7 @@ def service():
             except PilotError: raise
             except Exception: log('LOCAL CONTROL UNAVAILABLE at startup; existing exits only')
             recover(s,api,markets)
-            log('V14 START',NAME,'series',SERIES,'base',CONTROL.status()['cycle_base'],'trigger',TRIGGER,'limit',MAX_ENTRY,'stop',STOP,'TP',TP,'two five-loss sequences before realized recovery','BTC V17.5 persistent exhausted sequence','growth_divisor',50,'recovery_divisor',25,'ten_loss_funding_at_fixed_base',minimum_funding(CONTROL.status()['cycle_base']),'cash_high_water',CONTROL.status()['cash_high_water'],'peak_base',CONTROL.status()['peak_base'])
+            cs=CONTROL.status(); log('V18 START',NAME,'series',SERIES,'trigger',TRIGGER,'limit',MAX_ENTRY,'stop',STOP,'native_TP',TP,'allocation', '0.05','target_qty',cs['peak_qty'],'high_water',cs['high_water'],'realized_equity',cs['realized_equity'],'v18_count',cs['v18_count'],'historical_results',cs['historical_count'])
             if NAME=='BTC': log('BTC EMERGENCY V14.2','persistent breach latch','native grace',NATIVE_GRACE_SECONDS,'marketable reduce-only IOC at minimum supported valid tick')
             heartbeat=0; failures=0
             while s['phase'] not in ('HALTED','FINISHED'):
@@ -946,8 +948,7 @@ def service():
                     raise
                 if time.monotonic()-heartbeat>=30:
                     try:
-                        cs=CONTROL.status(); log('V14 HEARTBEAT',NAME,'phase',s['phase'],'streak',cs['current_loss_streak'],
-                            'next_qty',qty_for(cs['streak'][NAME],cs.get('cycle_base') or 0),'local_armed',cs['armed'],'local_halt',cs['halt'],'base',cs['cycle_base'],'multiplier',cs['multiplier'],'first_sequence_exhausted',cs['first_sequence_exhausted'],'ladder_index',cs['streak'][NAME],'realized_equity',cs['realized_equity'],'cash_high_water',cs['cash_high_water'])
+                        cs=CONTROL.status(); log('V18 HEARTBEAT',NAME,'phase',s['phase'],'next_target_qty',cs['peak_qty'],'local_armed',cs['armed'],'local_halt',cs['halt'],'realized_equity',cs['realized_equity'],'high_water',cs['high_water'],'v18_count',cs['v18_count'],'v18_net',cs['v18_net'])
                     except Exception: log('V14 HEARTBEAT',NAME,'phase',s['phase'],'LOCAL CONTROL UNAVAILABLE — NO NEW ENTRIES')
                     heartbeat=time.monotonic()
                 time.sleep(CHECK_INTERVAL)
@@ -957,9 +958,9 @@ def service():
 def main():
     if os.environ.get('V14_ARM')!=ARM_VALUE:
         while True:
-            log('V14 DISARMED',NAME,'no exchange requests or orders'); time.sleep(30)
+            log('V18 DISARMED',NAME,'no exchange requests or orders'); time.sleep(30)
     try: service()
     except Exception as e:
-        log('V14 NOT STARTED',str(e)); sys.exit(1)
+        log('V18 NOT STARTED',str(e)); sys.exit(1)
 
 if __name__=='__main__': main()
