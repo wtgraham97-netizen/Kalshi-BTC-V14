@@ -6,12 +6,12 @@ from contextlib import contextmanager
 from decimal import Decimal as D
 from pathlib import Path
 import fcntl, json, sqlite3, time
-from strategy import NAME, qty_for, next_streak, base_for, LOSS_LIMIT, post_win_sizing, MULTIPLIERS, UNIT_DEBIT, minimum_funding
+from strategy import NAME, qty_for, next_streak, base_for, LOSS_LIMIT, size_for, SEQUENCE_LENGTH, advance_sequence, MULTIPLIERS, UNIT_DEBIT, minimum_funding
 BASE={'BTC':0}
 
 
 def initial(name=NAME):
-    return {'strategy':name,'armed':False,'halt':None,'streak':{name:0},'active':{},'seen':{name:[]},'completed':{name:0},'cycle_base':None,'sizing_version':161,'multiplier':1,'cash_high_water':None,'peak_base':None}
+    return {'strategy':name,'armed':False,'halt':None,'streak':{name:0},'active':{},'seen':{name:[]},'completed':{name:0},'cycle_base':None,'sizing_version':175,'multiplier':1,'cash_high_water':None,'peak_base':None,'realized_equity':None,'first_sequence_exhausted':False,'current_loss_streak':0}
 
 
 def permission(s,name):
@@ -37,16 +37,25 @@ def reserve(s,name,cid,ticker,cash,price,fee):
 def apply_result(s,name,cid,net,cash=None):
     a=s['active'].get(name)
     if s['strategy']!=name or not a or a['cid']!=cid: raise RuntimeError('Missing matching local entry reservation')
-    s['streak'][name]=next_streak(s['streak'][name],net); s['completed'][name]+=1
+    net=D(str(net))
+    equity,high,exhausted,current,halted=advance_sequence(s['realized_equity'],s['cash_high_water'],s['first_sequence_exhausted'],s['current_loss_streak'],net)
+    was_exhausted=s['first_sequence_exhausted']
+    s.update(realized_equity=str(equity),cash_high_water=str(high),first_sequence_exhausted=exhausted,current_loss_streak=current)
+    # Legacy ladder index, not the number of consecutive losses. The first exhausted
+    # sequence contributes five slots until realized recovery, even across wins.
+    s['streak'][name]=SEQUENCE_LENGTH*int(exhausted)+current
+    s['completed'][name]+=1
     del s['active'][name]
-    if D(str(net))>0:
-        if cash is None: raise RuntimeError('Post-win cash required')
-        base, high, peak = post_win_sizing(cash,s['cash_high_water'],s['peak_base'])
-        s['cycle_base']=base; s['cash_high_water']=str(high); s['peak_base']=peak
-        if base<1: s['armed']=False; s['halt']=s['halt'] or name+' insufficient cash for recovery base unit'
+    # Recalculate only at a realized win or on entry to recovery after loss five.
+    # Lock the base within each individual five-loss run.
+    if net>0 or (exhausted and not was_exhausted):
+        if cash is None: raise RuntimeError('Post-result available cash required')
+        base=size_for(cash,exhausted)
+        s['cycle_base']=base; s['peak_base']=max(s['peak_base'],base)
+        if base<1: s['armed']=False; s['halt']=s['halt'] or name+' insufficient cash for full base unit'
     s['multiplier']=MULTIPLIERS[s['streak'][name]] if s['streak'][name]<LOSS_LIMIT else 0
-    if s['streak'][name]>=LOSS_LIMIT:
-        s['halt']=s['halt'] or name+' reached eight consecutive realized net losses'; s['armed']=False
+    if halted:
+        s['halt']=s['halt'] or name+' exhausted second five-loss sequence before realized high-water recovery'; s['armed']=False
     return s['streak'][name]
 
 
@@ -74,35 +83,55 @@ class Control:
         try: c.execute('PRAGMA synchronous=FULL'); yield c
         finally: c.close()
     def migrate(self, engine_state, cash_reader, verify_flat):
-        # Only transition from the existing V15 control after a fresh cycle, flat and paused.
+        """Reconstruct the new five-loss campaign from verified V16.1 records.
+        Never silently clear an exhausted sequence, old halt, or pending intent.
+        Only the observed production V16.1 schema is supported by this package.
+        """
         with self.lock() as l:
             s=l.read_raw()
-            if s.get('sizing_version')==161:
+            if s.get('sizing_version')==175:
                 l.read(); return False
-            version=s.get('sizing_version')
-            if version not in (15,16): raise RuntimeError('Expected V15 or V16 sizing version')
-            if s.get('armed') is not False or s.get('halt') or s.get('active') != {} or s.get('streak') != {'BTC':0}:
-                raise RuntimeError('V16 migration requires paused, unhalted, flat BTC at zero loss streak')
+            if s.get('sizing_version')!=161:
+                raise RuntimeError('V17.5 migration requires existing V16.1 state; other versions require review')
+            if s.get('armed') is not False or s.get('halt') or s.get('active')!={} or s.get('streak')!={'BTC':0}:
+                raise RuntimeError('V17.5 migration requires paused, unhalted BTC at zero streak')
             if not engine_state or engine_state.get('phase')!='IDLE' or engine_state.get('position') is not None:
-                raise RuntimeError('V16 migration requires existing flat IDLE engine state')
-            count=l.c.execute('SELECT COUNT(*) FROM results').fetchone()[0]
-            if s.get('completed') != {'BTC':count} or engine_state.get('completed_markets')!=count:
-                raise RuntimeError('V16 migration: historical result count mismatch')
+                raise RuntimeError('V17.5 migration requires flat IDLE engine')
+            rows=l.c.execute('SELECT cid,strategy,ticker,net,streak FROM results ORDER BY rowid').fetchall()
+            count=len(rows)
+            if s.get('completed')!={'BTC':count} or engine_state.get('completed_markets')!=count:
+                raise RuntimeError('V17.5 migration historical result count mismatch')
+            anchor=self.path.with_name('v14_btc_control.pre_v161_1796055197208506502.sqlite3')
+            with sqlite3.connect(anchor.resolve().as_uri()+'?mode=ro',uri=True) as prior:
+                original=prior.execute('SELECT cid,strategy,ticker,net,streak FROM results ORDER BY rowid').fetchall()
+                old=json.loads(prior.execute('SELECT body FROM control WHERE id=1').fetchone()[0])
+            if len(original)!=132 or rows[:132]!=original or old.get('sizing_version')!=16 or old.get('completed')!={'BTC':132} or old.get('active') or old.get('halt') or old.get('armed') is not False or old.get('streak')!={'BTC':0}:
+                raise RuntimeError('V17.5 migration anchor backup mismatch')
+            if any(e.get('completed',132)>=132 for e in s.get('manual_rearm_events',[])):
+                raise RuntimeError('V17.5 migration manual rearm after anchor requires review')
+            equity=high=D('146.63'); exhausted=False; current=0; halted=False; legacy=0
+            for _,name,_,net,recorded in rows[132:]:
+                if name!='BTC' or not D(net).is_finite(): raise RuntimeError('Invalid historical result')
+                legacy=min(8,legacy+1) if D(net)<0 else (0 if D(net)>0 else legacy)
+                if legacy!=recorded: raise RuntimeError('V17.5 migration legacy streak mismatch')
+                if not halted:
+                    equity,high,exhausted,current,halted=advance_sequence(equity,high,exhausted,current,net)
+                else:
+                    equity+=D(net)  # retain historical halt even if later profits occurred
+            if legacy!=s['streak']['BTC']: raise RuntimeError('V17.5 migration final streak mismatch')
             verify_flat()
-            cash=D(str(cash_reader()))
-            calculated=base_for(cash)
-            base=calculated if version==15 else s['cycle_base']
-            if type(base) is not int or base<0: raise RuntimeError('Invalid prior base')
-            if version==16 and cash<D(base)*D('13'): raise RuntimeError('Existing base lacks four-loss recovery funding; manual review required')
-            high=max(cash,D(base)*D('26'))
-            backup=self.path.with_name(self.path.stem+('.pre_v16_' if version==15 else '.pre_v161_')+str(time.time_ns())+'.sqlite3')
+            cash=D(str(cash_reader())); base=size_for(cash,exhausted)
+            index=SEQUENCE_LENGTH*int(exhausted)+current
+            backup=self.path.with_name(self.path.stem+'.pre_v175_'+str(time.time_ns())+'.sqlite3')
             dest=sqlite3.connect(backup)
             try: l.c.backup(dest)
             finally: dest.close()
-            s['sizing_version']=161; s['cycle_base']=base; s['multiplier']=1; s['cash_high_water']=str(high); s['peak_base']=base
-            if base<1: s['halt']='BTC insufficient cash for initial V16 base unit'; s['armed']=False
-            l.write(s)
-            print('V16.1 MIGRATION VERIFIED historical_results',count,'cycle_base',base,'cash_high_water',high,'peak_base',base,'eight_loss_funding',minimum_funding(base),'backup',backup,flush=True)
+            s.update(sizing_version=175,armed=False,cycle_base=base,peak_base=base,realized_equity=str(equity),cash_high_water=str(high),first_sequence_exhausted=exhausted,current_loss_streak=current,multiplier=MULTIPLIERS[index] if index<LOSS_LIMIT else 0)
+            s['streak']['BTC']=index
+            if halted: s['halt']='BTC historical second five-loss sequence exhausted before realized high-water recovery; manual review required'
+            elif base<1: s['halt']='BTC insufficient cash for V17.5 base unit'
+            l.write(s); l.read()
+            print('V17.5 MIGRATION VERIFIED historical_results',count,'cycle_base',base,'realized_equity',equity,'cash_high_water',high,'first_sequence_exhausted',exhausted,'current_loss_streak',current,'ladder_index',index,'halt',s['halt'],'backup',backup,flush=True)
             return True
     def status(self):
         with self.connection() as c: return Locked(c,self.name).read()
@@ -145,11 +174,14 @@ class Locked:
         return s
     def read(self):
         s=self.read_raw()
-        if s.get('sizing_version')!=161: raise RuntimeError('V16.1 migration required')
+        if s.get('sizing_version')!=175: raise RuntimeError('V17.5 live-capable schema required')
         if s['cycle_base'] is not None:
-            peak=s.get('peak_base'); high=D(str(s.get('cash_high_water')))
-            if type(peak) is not int or peak<s['cycle_base'] or not high.is_finite() or high<D(peak)*D('26'): raise RuntimeError('Invalid persisted high-water state')
-        streak=s['streak'][self.name]
+            peak=s.get('peak_base'); high=D(str(s.get('cash_high_water'))); equity=D(str(s.get('realized_equity')))
+            if type(peak) is not int or peak<s['cycle_base'] or not high.is_finite() or not equity.is_finite() or high<0 or (equity>high and not s['halt']): raise RuntimeError('Invalid persisted high-water state')
+        streak=s['streak'][self.name]; exhausted=s.get('first_sequence_exhausted'); current=s.get('current_loss_streak')
+        if type(exhausted) is not bool or type(current) is not int or not 0<=current<=SEQUENCE_LENGTH or (current==SEQUENCE_LENGTH and not exhausted) or streak!=SEQUENCE_LENGTH*int(exhausted)+current:
+            raise RuntimeError('Persisted sequence mismatch')
+        if streak==LOSS_LIMIT and (not s['halt'] or s['armed']): raise RuntimeError('Invalid exhausted shutdown state')
         qty_for(streak,s['cycle_base'] if s['cycle_base'] is not None else 0)
         if s.get('multiplier')!=(MULTIPLIERS[streak] if streak<LOSS_LIMIT else 0): raise RuntimeError('Persisted multiplier mismatch')
         if s['cycle_base'] is None and (streak or s['armed']): raise RuntimeError('Missing persisted cycle base')
@@ -186,39 +218,30 @@ class Locked:
 
 
 if __name__=='__main__':
-    import argparse
-    p=argparse.ArgumentParser(); p.add_argument('action',choices=['init','status','arm','halt','results','rearm-eight-loss']); p.add_argument('--confirm',default=''); a=p.parse_args()
+    import argparse, os
+    from strategy import ARM, SERIES, validate_fee_metadata
+    p=argparse.ArgumentParser(); p.add_argument('action',choices=['status','arm','pause','halt','results']); p.add_argument('--confirm',default=''); a=p.parse_args()
     if not Path('/data').is_mount(): raise SystemExit('Persistent /data volume required')
     c=Control()
-    with c.lock(create=a.action=='init') as l:
+    with c.lock() as l:
         if a.action=='arm':
-            if a.confirm!='V13_FLAT_AND_STOPPED': raise SystemExit('Verify V13 stopped, account flat at transition, and this series flat; explicit confirmation required')
+            if a.confirm!='V17_5_PAPER_VALIDATED_AND_BTC_FLAT': raise SystemExit('Complete forward paper validation and verify ordinary/conditional orders flat before explicit live activation')
+            if os.environ.get('V14_ARM')!=ARM: raise SystemExit('V17.5 environment authorization missing')
             s=l.read()
-            if s['halt'] or s['active'] or s['cycle_base'] is None or s['cycle_base']<1 or s['streak'][NAME]>=LOSS_LIMIT or Path('/data/STOP_NEW_ENTRIES').exists(): raise SystemExit('Cannot arm latched, active or stopped control; manual reconciliation required')
-            from preflight import verify_series_flat
-            verify_series_flat()
-            s['armed']=True; l.write(s)
-        elif a.action=='rearm-eight-loss':
-            if a.confirm!='V16_EIGHT_LOSS_REVIEWED_FLAT': raise SystemExit('Explicit eight-loss review and flat-account confirmation required')
-            s=l.read()
-            if s['armed'] or s['active'] or s['streak'][NAME]!=LOSS_LIMIT or s['halt']!=NAME+' reached eight consecutive realized net losses' or Path('/data/STOP_NEW_ENTRIES').exists(): raise SystemExit('Not a clean eight-loss halt; manual reconciliation required')
-            engine=json.loads(Path('/data/v14_btc_state.json').read_text())
-            if engine.get('phase')!='IDLE' or engine.get('position') is not None or engine.get('completed_markets')!=s['completed'][NAME]: raise SystemExit('Engine not flat or count mismatch')
+            if s['halt'] or s['active'] or not s['cycle_base'] or s['streak'][NAME]>=LOSS_LIMIT or Path('/data/STOP_NEW_ENTRIES').exists(): raise SystemExit('Cannot arm halted, active or stopped control; manual review required')
             from preflight import verify_series_flat
             from kalshi_api_helpers import API
-            from strategy import validate_fee_metadata,SERIES
-            import os
             api=API(os.environ.get('KALSHI_API_KEY_ID',''),os.environ.get('KALSHI_PRIVATE_KEY_PEM',''))
-            verify_series_flat(api)
-            validate_fee_metadata(api.request('GET','/series/'+SERIES).get('series',{}))
-            cash=D(str(api.balance()['balance']))/100
-            if s['cycle_base']<1 or cash<minimum_funding(s['cycle_base']): raise SystemExit('Cannot fund another eight-loss sequence at the locked base; do not rearm')
-            s['manual_rearm_events']=s.get('manual_rearm_events',[])+[{'utc':time.time(),'completed':s['completed'][NAME],'prior_streak':LOSS_LIMIT,'base':s['cycle_base']}]
-            s['streak'][NAME]=0; s['multiplier']=1; s['halt']=None
-            # Separate explicit arm required; never auto-activate after loss limit.
-            l.write(s)
+            verify_series_flat(api); validate_fee_metadata(api.request('GET','/series/'+SERIES).get('series',{}))
+            from live_18h import read_state, available_cents
+            engine=read_state()
+            if not engine or engine.get('phase')!='IDLE' or engine.get('position') is not None or engine.get('completed_markets')!=s['completed'][NAME]: raise SystemExit('Engine not flat/reconciled')
+            if D(available_cents(api))/100 < D(qty_for(s['streak'][NAME],s['cycle_base']))*UNIT_DEBIT: raise SystemExit('Insufficient available buying power')
+            s['armed']=True; l.write(s)
+        elif a.action=='pause':
+            s=l.read_raw(); s['armed']=False; l.write(s)
         elif a.action=='halt':
             s=l.read(); s['armed']=False; s['halt']=s['halt'] or 'operator halt'; l.write(s)
         elif a.action=='results':
             print(json.dumps(l.c.execute('SELECT * FROM results ORDER BY rowid').fetchall())); raise SystemExit(0)
-        print(json.dumps(l.read(),indent=2))
+        print(json.dumps(l.read_raw() if a.action=='pause' else l.read(),indent=2))

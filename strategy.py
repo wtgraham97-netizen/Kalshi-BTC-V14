@@ -6,10 +6,11 @@ NAME = json.loads(Path(__file__).with_name('strategy.json').read_text())['strate
 if NAME not in ('BTC','ETH'): raise RuntimeError('Invalid strategy')
 SERIES = 'KX'+NAME+'15M'
 BASE_QTY = 0  # BTC V15: calculate from available cash
-LOSS_LIMIT = 8
-MULTIPLIERS = (1, 2, 4, 8, 1, 2, 4, 8)
-UP_THRESHOLD = D("26")
-RECOVERY_DIVISOR = D("13")
+SEQUENCE_LENGTH = 5
+LOSS_LIMIT = 2*SEQUENCE_LENGTH
+MULTIPLIERS = (1, 2, 4, 8, 16)*2
+UP_THRESHOLD = D("50")
+RECOVERY_DIVISOR = D("25")
 FEE_MULTIPLIER = D("1")
 TAKER_RATE = D(".07")
 MAKER_RATE = D(".0175")
@@ -42,16 +43,31 @@ def minimum_funding(base):
     if type(base) is not int or base<0: raise ValueError('Invalid base')
     return DOWN_THRESHOLD*base
 
-def post_win_sizing(cash, high_water, peak_base):
-    cash, high_water = D(str(cash)), D(str(high_water))
-    if not cash.is_finite() or cash < 0 or not high_water.is_finite() or high_water < 0 or type(peak_base) is not int or peak_base < 0:
-        raise ValueError('Invalid sizing inputs')
-    if cash > high_water:
-        base = base_for(cash)
-        return base, cash, base
-    return min(peak_base, int(cash // RECOVERY_DIVISOR)), high_water, peak_base
+def advance_sequence(equity, high, exhausted, current, net):
+    """Apply a verified realized BTC result; deposits and mark-to-market do not count."""
+    equity, high, net=map(lambda x:D(str(x)),(equity,high,net))
+    if not all(x.is_finite() for x in (equity,high,net)) or high<0 or equity>high or type(exhausted) is not bool or type(current) is not int or not 0<=current<SEQUENCE_LENGTH:
+        raise ValueError('Invalid realized sequence inputs')
+    equity+=net
+    if net>0:
+        current=0
+        if equity>=high:
+            high=equity; exhausted=False
+    elif net<0:
+        current+=1
+        if current==SEQUENCE_LENGTH and not exhausted:
+            exhausted=True; current=0
+    return equity,high,exhausted,current,bool(exhausted and current==SEQUENCE_LENGTH)
 
-ARM='AUTHORIZE_V14_'+NAME+'_REAL_MONEY'
+
+def size_for(cash, exhausted=False):
+    cash=D(str(cash))
+    if not cash.is_finite() or cash<0 or type(exhausted) is not bool:
+        raise ValueError('Invalid available cash or recovery flag')
+    return int(cash//(RECOVERY_DIVISOR if exhausted else UP_THRESHOLD))
+
+
+ARM='AUTHORIZE_V17_5_BTC_REAL_MONEY'
 
 def qty_for(streak, base=BASE_QTY):
     if type(streak) is not int or not 0<=streak<=LOSS_LIMIT: raise ValueError('Invalid loss streak')

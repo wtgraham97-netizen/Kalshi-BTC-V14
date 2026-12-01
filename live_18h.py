@@ -527,14 +527,15 @@ def finish_trade(s, api):
         update(s,'SETTLEMENT_PENDING'); return
     net=realized_net_pnl(api,p)
     # Record local loss and latch shutdown before allowing local IDLE. Retry is idempotent.
-    try: streak=CONTROL.finish(NAME,p['entry_cid'],p['ticker'],net,Decimal(available_cents(api))/100 if net>0 else None)
+    try: streak=CONTROL.finish(NAME,p['entry_cid'],p['ticker'],net,Decimal(available_cents(api))/100)
     except Exception:
         log('LOCAL RESULT STORE UNAVAILABLE; holding completed position in reconciliation; no new entries')
         update(s,'SETTLEMENT_PENDING'); return
     updated=dict(s,phase='IDLE',position=None,completed_markets=s['completed_markets']+1,
                  last_realized_net_pnl_usd=str(net),last_completed_ticker=p['ticker'],updated_at=time.time())
     persist(updated); s.update(updated)
-    log('V14 RESULT',NAME,p['ticker'],'net',net,'loss_streak',streak,'next_qty',qty_for(streak,CONTROL.status().get('cycle_base') or 0))
+    cs=CONTROL.status()
+    log('V14 RESULT',NAME,p['ticker'],'net',net,'loss_streak',cs['current_loss_streak'],'next_qty',qty_for(streak,cs.get('cycle_base') or 0),'first_sequence_exhausted',cs['first_sequence_exhausted'],'ladder_index',streak,'realized_equity',cs['realized_equity'],'cash_high_water',cs['cash_high_water'])
 
 
 def exit_fill_count(api, p):
@@ -912,7 +913,7 @@ def service():
             except PilotError: raise
             except Exception: log('LOCAL CONTROL UNAVAILABLE at startup; existing exits only')
             recover(s,api,markets)
-            log('V14 START',NAME,'series',SERIES,'base',CONTROL.status()['cycle_base'],'trigger',TRIGGER,'limit',MAX_ENTRY,'stop',STOP,'TP',TP,'eight-loss local latch','BTC V16.1 two four-loss cycles','growth_divisor',26,'recovery_divisor',13,'eight_loss_funding',minimum_funding(CONTROL.status()['cycle_base']),'cash_high_water',CONTROL.status()['cash_high_water'],'peak_base',CONTROL.status()['peak_base'])
+            log('V14 START',NAME,'series',SERIES,'base',CONTROL.status()['cycle_base'],'trigger',TRIGGER,'limit',MAX_ENTRY,'stop',STOP,'TP',TP,'two five-loss sequences before realized recovery','BTC V17.5 persistent exhausted sequence','growth_divisor',50,'recovery_divisor',25,'ten_loss_funding_at_fixed_base',minimum_funding(CONTROL.status()['cycle_base']),'cash_high_water',CONTROL.status()['cash_high_water'],'peak_base',CONTROL.status()['peak_base'])
             if NAME=='BTC': log('BTC EMERGENCY V14.2','persistent breach latch','native grace',NATIVE_GRACE_SECONDS,'marketable reduce-only IOC at minimum supported valid tick')
             heartbeat=0; failures=0
             while s['phase'] not in ('HALTED','FINISHED'):
@@ -945,8 +946,8 @@ def service():
                     raise
                 if time.monotonic()-heartbeat>=30:
                     try:
-                        cs=CONTROL.status(); log('V14 HEARTBEAT',NAME,'phase',s['phase'],'streak',cs['streak'][NAME],
-                            'next_qty',qty_for(cs['streak'][NAME],cs.get('cycle_base') or 0),'local_armed',cs['armed'],'local_halt',cs['halt'],'base',cs['cycle_base'],'multiplier',cs['multiplier'])
+                        cs=CONTROL.status(); log('V14 HEARTBEAT',NAME,'phase',s['phase'],'streak',cs['current_loss_streak'],
+                            'next_qty',qty_for(cs['streak'][NAME],cs.get('cycle_base') or 0),'local_armed',cs['armed'],'local_halt',cs['halt'],'base',cs['cycle_base'],'multiplier',cs['multiplier'],'first_sequence_exhausted',cs['first_sequence_exhausted'],'ladder_index',cs['streak'][NAME],'realized_equity',cs['realized_equity'],'cash_high_water',cs['cash_high_water'])
                     except Exception: log('V14 HEARTBEAT',NAME,'phase',s['phase'],'LOCAL CONTROL UNAVAILABLE — NO NEW ENTRIES')
                     heartbeat=time.monotonic()
                 time.sleep(CHECK_INTERVAL)
