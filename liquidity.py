@@ -45,7 +45,7 @@ def analyze(book,side):
     return {'best_ask':str(asks[0][0]) if asks else None,'best_bid':str(bids[0][0]) if bids else None,
             'entry_at_most_82c':scenario(asks,D('.82'),True),
             'stop_at_least_70c':scenario(bids,D('.70'),False),
-            'tp_at_least_99_9c':scenario(bids,D('.999'),False),
+            'tp_at_least_96c':scenario(bids,D('.96'),False),
             'marketable_exit_all_visible_bids':scenario(bids,None,False)}
 
 def epoch(value):
@@ -155,7 +155,7 @@ def report_fills(p,entries,exits,net=None):
                     'seconds_from_entry_submission':ts-submitted if ts is not None and submitted is not None and ts>=submitted else None,
                     'entry_vs_limit':str(price-D('.82')) if kind=='entry' else None,
                     'exit_vs_stop':str(price-D('.70')) if kind=='exit' else None,
-                    'exit_vs_tp':str(price-D('.999')) if kind=='exit' else None})
+                    'exit_vs_tp':str(price-D('.96')) if kind=='exit' else None})
         bought=sum((D(f['qty']) for f in out if f['type']=='entry'),D(0))
         sold=sum((D(f['qty']) for f in out if f['type']=='exit'),D(0))
         order_timing=[]

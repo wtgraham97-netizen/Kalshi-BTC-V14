@@ -16,6 +16,7 @@ from kalshi_api_helpers import (API, PilotError, TRIGGER, MAX_ENTRY, STOP, TP,
 from strategy import (NAME,SERIES,ARM,STOP,SLIPPAGE_CENTS,EXIT_FLOOR,
                       MIN_SECONDS_LEFT,ENTRY_SECONDS,FEE_RESERVE,signal_side)
 from shared import Control
+from v19_control import target_qty
 from strategy import validate_fee_metadata
 from liquidity import emit, near_exit, report_fills, start_observer
 ARM_VALUE=ARM
@@ -59,7 +60,7 @@ def read_state() -> dict | None:
 
 def check_preflight():
     if os.environ.get('V14_ARM') != ARM_VALUE:
-        raise PilotError('DISARMED: explicit V14 live authorization missing')
+        raise PilotError('DISARMED: explicit V19 live authorization missing')
     if not STATE_DIR.is_mount():
         raise PilotError('No persistent volume at /data')
 
@@ -341,6 +342,11 @@ def trim_market_history(s):
             s[field] = items[-MAX_MARKET_HISTORY:]
 
 
+def entry_expiry(close_ts,now):
+    # Retain the original 30-second entry lifetime, but never beyond T-180.
+    return int(min(now+ENTRY_SECONDS,close_ts-MIN_SECONDS_LEFT))
+
+
 def make_entry(s, api, ticker, outcome, close_ts, markets):
     if s['phase']!='IDLE' or STOP_FILE.exists(): return
     if ticker in s.get('seen_markets',[]): return
@@ -354,12 +360,14 @@ def make_entry(s, api, ticker, outcome, close_ts, markets):
         close_ts=snap.close_ts
         prior=[f['fill_id'] for f in closing_fills(api,ticker,outcome)]
         cash=Decimal(available_cents(api))/100
+        # Recheck after potentially slow balance/fill reads, before reserving.
+        if close_ts-time.time()<=MIN_SECONDS_LEFT: return
         cid=str(uuid.uuid4())
         qty=l.reserve(NAME,cid,ticker,cash,MAX_ENTRY,FEE_RESERVE)
         if not qty:
             log('ENTRY SKIPPED:',ticker,'local_halt',l.read().get('halt'))
             return
-        expiry=int(min(time.time()+ENTRY_SECONDS,close_ts-20))
+        expiry=entry_expiry(close_ts,time.time())
         if expiry<=time.time()+1 or STOP_FILE.exists():
             state=l.read(); del state['active'][NAME]; l.write(state); return
         p={'ticker':ticker,'outcome':outcome,'close_ts':close_ts,'entry_cid':cid,'entry_oid':None,
@@ -368,10 +376,17 @@ def make_entry(s, api, ticker, outcome, close_ts, markets):
            'closing_fill_ids_before_entry':prior,'prior_trigger_id':None,'wait_until':expiry,'entry_submitted_at':time.time()}
         s['entry_attempts']+=1; s['seen_markets'].append(ticker); trim_market_history(s)
         update(s,'ENTRY_SENDING',position=p)
-        log('V14 ENTRY REQUEST',NAME,ticker,outcome,'qty',qty,'limit',MAX_ENTRY,'stop',STOP,'TP',TP)
+        log('V19 ENTRY INTENT',NAME,ticker,outcome,'qty',qty,'limit',MAX_ENTRY,'stop',STOP,'TP',TP,'expiry',expiry)
         # Intent committed before exchange write. A failure leaves the intent blocking this bot.
         l.read()
         emit('entry_depth',p,observed_bid=str(getattr(snap,outcome).bid),observed_ask=str(getattr(snap,outcome).ask))
+        # Last possible local guard before the exchange write. The exchange-side
+        # expiration independently limits resting entry lifetime to the cutoff.
+        if time.time()+1>=expiry or close_ts-time.time()<=MIN_SECONDS_LEFT or STOP_FILE.exists():
+            cs=l.read(); cs['active'].pop(NAME); l.write(cs)
+            update(s,'IDLE',position=None)
+            log('V19 ENTRY ABANDONED BEFORE SUBMISSION',ticker); return
+        log('V19 ENTRY REQUEST',NAME,ticker,outcome,'qty',qty,'limit',MAX_ENTRY,'stop',STOP,'TP',TP)
         result=submit_native_entry(api,ticker=ticker,outcome=outcome,expiry=expiry,client_id=cid,quantity=qty)
         oid=result.get('order_id') or (result.get('order') or {}).get('order_id')
         if not oid: raise PilotError('Entry order ID missing; inspect account')
@@ -444,14 +459,16 @@ def after_entry(s, api):
     if qty>target: raise PilotError('Position exceeds submitted quantity')
     oid=p.get('entry_oid')
     if not oid: raise PilotError('Unknown entry order ID. Manual reconciliation needed')
-    if STOP_FILE.exists() or CONTROL.drain():
+    cutoff=time.time()>=p['close_ts']-MIN_SECONDS_LEFT
+    if cutoff or STOP_FILE.exists() or CONTROL.drain():
+        if cutoff: log('V19 ENTRY CUTOFF; RECONCILING REMAINDER',ticker)
         p['wait_until']=0; persist(s)
         cancel_known(api,oid,ticker)
         qty=current_position_qty(api,ticker,outcome)
     if qty==0:
         order=order_read_retry(api,oid)
         if order['status'] not in ('executed','canceled'):
-            if time.time()<min(p['close_ts']-20,p.get('wait_until',0)): return
+            if time.time()<min(p['close_ts']-MIN_SECONDS_LEFT,p.get('wait_until',0)): return
             order=cancel_known(api,oid,ticker)
         actual=verified_entry_fills(api,p,order)
         qty=current_position_qty(api,ticker,outcome)
@@ -528,7 +545,9 @@ def finish_trade(s, api):
         update(s,'SETTLEMENT_PENDING'); return
     net=realized_net_pnl(api,p)
     # Record verified net and strategy equity before allowing local IDLE. Retry is idempotent.
-    try: CONTROL.finish(NAME,p['entry_cid'],p['ticker'],net,filled_qty=p['verified_total_entry_qty'])
+    try:
+        cash=Decimal(available_cents(api))/100 if net>0 else None
+        CONTROL.finish(NAME,p['entry_cid'],p['ticker'],net,cash=cash,filled_qty=p['verified_total_entry_qty'])
     except Exception:
         log('LOCAL RESULT STORE UNAVAILABLE; holding completed position in reconciliation; no new entries')
         update(s,'SETTLEMENT_PENDING'); return
@@ -536,7 +555,7 @@ def finish_trade(s, api):
                  last_realized_net_pnl_usd=str(net),last_completed_ticker=p['ticker'],updated_at=time.time())
     persist(updated); s.update(updated)
     cs=CONTROL.status()
-    log('V18 RESULT',NAME,p['ticker'],'net',net,'next_target_qty',cs['peak_qty'],'realized_equity',cs['realized_equity'],'high_water',cs['high_water'],'v18_count',cs['v18_count'],'v18_net',cs['v18_net'])
+    log('V19 RESULT',NAME,p['ticker'],'net',net,'loss_streak',cs['loss_streak'],'cycle_base',cs['cycle_base'],'next_qty',target_qty(cs),'v19_count',cs['v19_count'],'v19_net',cs['v19_net'],'local_halt',cs['halt'])
 
 
 def exit_fill_count(api, p):
@@ -873,7 +892,7 @@ def recover_cancel_404(s,api):
         cs['active'].pop(NAME); cs['halt']=None; cs['armed']=False
         update(s,'IDLE',position=None,last_error=None)
         l.write(cs)
-        log('V15.1 CANCEL HALT RECOVERED ZERO FILLS; REMAINS DISARMED',ticker,'target_qty',cs['peak_qty'])
+        log('V15.1 CANCEL HALT RECOVERED ZERO FILLS; REMAINS DISARMED',ticker,'target_qty',target_qty(cs))
         return True
 
 
@@ -884,9 +903,9 @@ def service():
         fcntl.flock(lockfile,fcntl.LOCK_EX|fcntl.LOCK_NB)
         api=API(os.environ.get('KALSHI_API_KEY_ID',''),os.environ.get('KALSHI_PRIVATE_KEY_PEM',''))
         s=read_state()
-        from preflight import verify_flat
+        from preflight import verify_series_flat
         def verify_migration():
-            verify_flat(api)
+            verify_series_flat(api)
             validate_fee_metadata(api.request('GET','/series/'+SERIES).get('series',{}))
             return True
         CONTROL.migrate(s,lambda: Decimal(available_cents(api))/100,verify_migration)
@@ -915,9 +934,9 @@ def service():
             except PilotError: raise
             except Exception: log('LOCAL CONTROL UNAVAILABLE at startup; existing exits only')
             recover(s,api,markets)
-            cs=CONTROL.status(); log('V18 START',NAME,'series',SERIES,'trigger',TRIGGER,'limit',MAX_ENTRY,'stop',STOP,'native_TP',TP,'allocation', '0.05','target_qty',cs['peak_qty'],'high_water',cs['high_water'],'realized_equity',cs['realized_equity'],'v18_count',cs['v18_count'],'historical_results',cs['historical_count'])
+            cs=CONTROL.status(); log('V19 START',NAME,'series',SERIES,'trigger',TRIGGER,'limit',MAX_ENTRY,'stop',STOP,'native_TP',TP,'entry_cutoff_seconds',MIN_SECONDS_LEFT,'divisor',62,'loss_limit',6,'cycle_base',cs['cycle_base'],'loss_streak',cs['loss_streak'],'next_qty',target_qty(cs),'v19_count',cs['v19_count'],'historical_results',cs['historical_count'])
             if NAME=='BTC': log('BTC EMERGENCY V14.2','persistent breach latch','native grace',NATIVE_GRACE_SECONDS,'marketable reduce-only IOC at minimum supported valid tick')
-            heartbeat=0; failures=0
+            heartbeat=0; failures=0; skip_scan_until=0
             while s['phase'] not in ('HALTED','FINISHED'):
                 now=time.time()
                 try:
@@ -931,11 +950,17 @@ def service():
                     elif phase=='IDLE':
                         if STOP_FILE.exists():
                             CONTROL.halt(NAME+' operator stop file'); update(s,'FINISHED'); break
-                        if CONTROL.allowed(NAME):
+                        if CONTROL.allowed(NAME) and now>=skip_scan_until:
                             m=markets.active_market(now)
-                            if m and m['ticker'] not in s.get('seen_markets',[]):
-                                snap=markets.snapshot(m['ticker'])
-                                if eligible(snap,time.time()): make_entry(s,api,m['ticker'],signal_side(snap),snap.close_ts,markets)
+                            if m:
+                                from kalshi_bot import parse_time
+                                closes=parse_time(m['close_time'])
+                                if closes-time.time()<=MIN_SECONDS_LEFT:
+                                    skip_scan_until=closes
+                                    log('V19 ENTRY SCAN PAUSED UNTIL NEXT MARKET',m['ticker'])
+                                elif m['ticker'] not in s.get('seen_markets',[]):
+                                    snap=markets.snapshot(m['ticker'])
+                                    if eligible(snap,time.time()): make_entry(s,api,m['ticker'],signal_side(snap),snap.close_ts,markets)
                     else: raise PilotError('Uncertain phase '+phase)
                     failures=0
                 except Exception as e:
@@ -948,7 +973,7 @@ def service():
                     raise
                 if time.monotonic()-heartbeat>=30:
                     try:
-                        cs=CONTROL.status(); log('V18 HEARTBEAT',NAME,'phase',s['phase'],'next_target_qty',cs['peak_qty'],'local_armed',cs['armed'],'local_halt',cs['halt'],'realized_equity',cs['realized_equity'],'high_water',cs['high_water'],'v18_count',cs['v18_count'],'v18_net',cs['v18_net'])
+                        cs=CONTROL.status(); log('V19 HEARTBEAT',NAME,'phase',s['phase'],'next_qty',target_qty(cs),'local_armed',cs['armed'],'local_halt',cs['halt'],'cycle_base',cs['cycle_base'],'loss_streak',cs['loss_streak'],'v19_count',cs['v19_count'],'v19_net',cs['v19_net'])
                     except Exception: log('V14 HEARTBEAT',NAME,'phase',s['phase'],'LOCAL CONTROL UNAVAILABLE — NO NEW ENTRIES')
                     heartbeat=time.monotonic()
                 time.sleep(CHECK_INTERVAL)
@@ -958,9 +983,9 @@ def service():
 def main():
     if os.environ.get('V14_ARM')!=ARM_VALUE:
         while True:
-            log('V18 DISARMED',NAME,'no exchange requests or orders'); time.sleep(30)
+            log('V19 DISARMED',NAME,'no exchange requests or orders'); time.sleep(30)
     try: service()
     except Exception as e:
-        log('V18 NOT STARTED',str(e)); sys.exit(1)
+        log('V19 NOT STARTED',str(e)); sys.exit(1)
 
 if __name__=='__main__': main()

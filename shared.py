@@ -7,7 +7,7 @@ from decimal import Decimal as D
 from pathlib import Path
 import fcntl, json, sqlite3, time
 from strategy import NAME, UNIT_DEBIT
-from v18_control import Control as V18Control, target_qty, affordable_qty, money
+from v19_control import Control as V19Control, target_qty, can_fund, FUNDS_HALT
 BASE={'BTC':0}
 
 
@@ -18,8 +18,9 @@ def permission(s,name):
 def reserve(s,name,cid,ticker,cash,price,fee):
     if not permission(s,name) or ticker in s['seen'][name]: return 0
     if D(str(price))+D(str(fee))!=UNIT_DEBIT: raise RuntimeError('Unexpected entry funding assumptions')
-    q=affordable_qty(s['peak_qty'],cash)
-    if not q: return 0
+    q=target_qty(s)
+    if not can_fund(q,cash):
+        s['armed']=False; s['halt']=FUNDS_HALT; return 0
     s['active'][name]={'cid':cid,'ticker':ticker,'qty':q,'reserved':str(D(q)*UNIT_DEBIT),'status':'intent'}
     s['seen'][name]=(s['seen'][name]+[ticker])[-4096:]
     return q
@@ -49,10 +50,10 @@ class Control:
         try: c.execute('PRAGMA synchronous=FULL'); yield c
         finally: c.close()
     def migrate(self, engine_state, cash_reader, verify_flat):
-        migrated=V18Control(self.path).migrate(engine_state,verify_flat,cash_reader)
+        migrated=V19Control(self.path).migrate(engine_state,verify_flat,cash_reader)
         if migrated:
             s=self.status()
-            print('V18 MIGRATION VERIFIED historical_results',s['historical_count'],'starting_equity',s['starting_equity'],'high_water',s['high_water'],'peak_qty',s['peak_qty'],'v18_count',s['v18_count'],'backup',s['migration_backup'],flush=True)
+            print('V19 MIGRATION VERIFIED historical_results',s['historical_count'],'starting_cash',s['starting_cash'],'cycle_base',s['cycle_base'],'loss_streak',s['loss_streak'],'v19_count',s['v19_count'],'backup',s['migration_backup'],flush=True)
         return migrated
     def status(self):
         with self.connection() as c: return Locked(c,self.name).read()
@@ -66,7 +67,7 @@ class Control:
     def finish(self,name,cid,ticker,net,cash=None,filled_qty=None):
         if name!='BTC': raise RuntimeError('Wrong strategy')
         # Engine calls only after certified flatness and fill/settlement reconciliation.
-        return V18Control(self.path).finish(cid,ticker,net,filled_qty,True)
+        return V19Control(self.path).finish(cid,ticker,net,filled_qty,True,cash=cash)
     def release(self,name,cid):
         with self.lock() as l:
             s=l.read(); a=s['active'].get(name)
@@ -81,7 +82,7 @@ class Control:
 class Locked:
     def __init__(self,c,name): self.c=c; self.name=name
     def initialize(self):
-        raise RuntimeError('Existing BTC database required for V18 migration')
+        raise RuntimeError('Existing BTC database required for V19 migration')
     def read_raw(self):
         row=self.c.execute('SELECT body FROM control WHERE id=1').fetchone()
         if row is None: raise RuntimeError('Local control missing; disarmed')
@@ -89,7 +90,7 @@ class Locked:
         if s.get('strategy')!=self.name: raise RuntimeError('Wrong strategy control database')
         return s
     def read(self):
-        return V18Control.read(self.c)
+        return V19Control.read(self.c)
     def write(self,s):
         if s.get('strategy')!=self.name: raise RuntimeError('Wrong strategy')
         q=self.c.execute('UPDATE control SET body=? WHERE id=1',(json.dumps(s),))
@@ -107,15 +108,16 @@ class Locked:
 if __name__=='__main__':
     import argparse, os
     from strategy import ARM, SERIES, validate_fee_metadata
-    p=argparse.ArgumentParser(); p.add_argument('action',choices=['status','arm','pause','halt','results','v18-results']); p.add_argument('--confirm',default=''); a=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument('action',choices=['status','arm','reactivate','pause','halt','results','v19-results']); p.add_argument('--confirm',default=''); a=p.parse_args()
     if not Path('/data').is_mount(): raise SystemExit('Persistent /data volume required')
     c=Control()
     with c.lock() as l:
-        if a.action=='arm':
-            if a.confirm!='V18_NATIVE_EXITS_AND_BTC_FLAT': raise SystemExit('Verify ordinary and conditional orders flat before explicit live activation')
-            if os.environ.get('V14_ARM')!=ARM: raise SystemExit('V18 environment authorization missing')
+        if a.action in ('arm','reactivate'):
+            expected='V19_NATIVE_EXITS_AND_BTC_FLAT' if a.action=='arm' else 'V19_RESET_CYCLE_AND_BTC_FLAT'
+            if a.confirm!=expected: raise SystemExit('Verify ordinary and conditional orders flat before explicit live activation')
+            if os.environ.get('V14_ARM')!=ARM: raise SystemExit('V19 environment authorization missing')
             s=l.read()
-            if s['halt'] or s['active'] or not s['peak_qty'] or Path('/data/STOP_NEW_ENTRIES').exists(): raise SystemExit('Cannot arm halted, active or stopped control; manual review required')
+            if s['active'] or (a.action=='arm' and (s['halt'] or not target_qty(s))) or Path('/data/STOP_NEW_ENTRIES').exists(): raise SystemExit('Cannot arm halted, active or stopped control; manual review required')
             from preflight import verify_series_flat
             from kalshi_api_helpers import API
             api=API(os.environ.get('KALSHI_API_KEY_ID',''),os.environ.get('KALSHI_PRIVATE_KEY_PEM',''))
@@ -123,14 +125,17 @@ if __name__=='__main__':
             from live_18h import read_state, available_cents
             engine=read_state()
             if not engine or engine.get('phase')!='IDLE' or engine.get('position') is not None or engine.get('completed_markets')!=s['completed'][NAME]: raise SystemExit('Engine not flat/reconciled')
-            if affordable_qty(s['peak_qty'],D(available_cents(api))/100)<1: raise SystemExit('Insufficient available buying power')
-            s['armed']=True; l.write(s)
+            cash=D(available_cents(api))/100
+            if a.action=='reactivate': V19Control.reactivate(l.c,cash)
+            else:
+                if not can_fund(target_qty(s),cash): raise SystemExit('Insufficient available buying power for full cycle order')
+                s['armed']=True; l.write(s)
         elif a.action=='pause':
             s=l.read_raw(); s['armed']=False; l.write(s)
         elif a.action=='halt':
             s=l.read(); s['armed']=False; s['halt']=s['halt'] or 'operator halt'; l.write(s)
-        elif a.action=='v18-results':
-            print(json.dumps(l.c.execute('SELECT * FROM v18_results ORDER BY rowid').fetchall())); raise SystemExit(0)
+        elif a.action=='v19-results':
+            print(json.dumps(l.c.execute('SELECT * FROM v19_results ORDER BY rowid').fetchall())); raise SystemExit(0)
         elif a.action=='results':
             print(json.dumps(l.c.execute('SELECT * FROM results ORDER BY rowid').fetchall())); raise SystemExit(0)
         print(json.dumps(l.read_raw() if a.action=='pause' else l.read(),indent=2))

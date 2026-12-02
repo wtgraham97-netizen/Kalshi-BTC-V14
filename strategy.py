@@ -8,15 +8,14 @@ SERIES = 'KX'+NAME+'15M'
 FEE_MULTIPLIER = D('1')
 TAKER_RATE = D('.07')
 MAKER_RATE = D('.0175')
-ALLOCATION = D('.05')
 
 TRIGGER = D('.80')
 MAX_ENTRY = D('.82') if NAME=='BTC' else D('.20')
 STOP = D('.70') if NAME=='BTC' else D('.005')
-TP = D('.999') if NAME=='BTC' else D('.50')
+TP = D('.96') if NAME=='BTC' else D('.50')
 SLIPPAGE_CENTS = 10 if NAME=='BTC' else 0
 EXIT_FLOOR = D('.60') if NAME=='BTC' else D('.001')
-MIN_SECONDS_LEFT=35
+MIN_SECONDS_LEFT=180
 ENTRY_SECONDS=30
 # Upper bound at the 82c limit, rounded up per whole contract to cents.
 # At standard quadratic rate, premium + fee increases throughout [0,.82].
@@ -27,7 +26,7 @@ def validate_fee_metadata(series):
     if series.get('ticker') != SERIES or series.get('fee_type') != 'quadratic' or D(str(series.get('fee_multiplier'))) != FEE_MULTIPLIER:
         raise RuntimeError('Unexpected series fee schedule: review before trading')
 
-ARM='AUTHORIZE_V18_BTC_REAL_MONEY'
+ARM='AUTHORIZE_V19_BTC_REAL_MONEY'
 
 def signal_side(snap, name=NAME):
     for side in ('yes','no'):
